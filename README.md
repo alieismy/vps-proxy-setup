@@ -81,7 +81,7 @@ The items below come from vps-hardening's approved requirements ([§7.2](https:/
 
 ## Project status
 
-- **Documents**: requirements v1.7 is approved, and v1.8, which follows the deployment manuals for the target and the blocking of traffic to China, awaits review; solution design v1.7 and verification plan v1.4 are approved, and their revisions for the direct REALITY target and the blocking of traffic to China (solution design v1.8, verification plan v1.5) await review; detailed design v1.1 (v1.0 approved, plus a confirmed read rule from the M1 evidence and the confirmed correction of the rule positions), with v1.2 awaiting review. The contracts are implemented and verified milestone by milestone.
+- **Documents**: requirements v1.7 is approved, and v1.8, which follows the deployment manuals for the target, the blocking of traffic to China and sniffing on the REALITY inbound, awaits review; solution design v1.7 and verification plan v1.4 are approved, and their revisions for the direct REALITY target and the blocking of traffic to China (solution design v1.8, verification plan v1.5) await review; detailed design v1.1 (v1.0 approved, plus a confirmed read rule from the M1 evidence and the confirmed correction of the rule positions), with v1.2 awaiting review. The contracts are implemented and verified milestone by milestone.
 - **Implementation**: milestones M1 to M5. M1 is implemented and passes in the CI virtual machines; M2 (first deployment) is not finished; there is no release yet.
 - **Acceptance**: the real Tunnel, a real target and the three clients are to be accepted on a test VPS, which needs separate authorization and has not been done.
 
