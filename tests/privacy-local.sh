@@ -24,11 +24,13 @@ esac
 patterns="$(mktemp)"
 trap 'rm -f -- "$patterns"' EXIT
 # A list saved with CRLF would keep \r in every pattern and match nothing.
-tr -d '\r' <"$list" | grep -vE '^[[:space:]]*(#|$)' >"$patterns" || fail 'the private list has no entries'
+# Case is folded with tr in the C locale (ASCII letters only) on both sides, and
+# grep matches with -F alone: Git for Windows' grep 3.0 aborts on -i with -F.
+tr -d '\r' <"$list" | LC_ALL=C tr '[:upper:]' '[:lower:]' | grep -vE '^[[:space:]]*(#|$)' >"$patterns" || fail 'the private list has no entries'
 
 found=0
 # grep exits 1 when nothing matches and 2 or more on an error; Git for
-# Windows' grep 3.0, for one, aborts whenever -i and -F are combined. An error
+# Windows' grep 3.0, for one, aborted whenever -i and -F were combined. An error
 # stops the scan: taken as "no match", it would pass files never read.
 grep_failed() {
   fail "grep failed with status $1 on $2; the scan is not valid on this host"
@@ -39,7 +41,10 @@ grep_failed() {
 while IFS= read -r -d '' file; do
   [ -f "$file" ] || continue
   rc=0
-  lines="$(grep -niIF -f "$patterns" -- "$file")" || rc=$?
+  lines="$(
+    LC_ALL=C tr '[:upper:]' '[:lower:]' <"$file" | grep -nIF -f "$patterns"
+    exit "$((PIPESTATUS[0] != 0 ? 2 : PIPESTATUS[1]))"
+  )" || rc=$?
   case "$rc" in
     0)
       printf '[x] %s: line %s\n' "$file" "$(cut -d: -f1 <<<"$lines" | tr '\n' ' ')"
@@ -57,7 +62,7 @@ done < <(git ls-files -co --exclude-standard -z)
 while IFS= read -r commit; do
   text="$(git show --format='%B' --no-color "$commit")"
   rc=0
-  grep -qiF -f "$patterns" <<<"$text" || rc=$?
+  grep -qF -f "$patterns" < <(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$text") || rc=$?
   case "$rc" in
     0)
       printf '[x] commit %s\n' "$commit"
