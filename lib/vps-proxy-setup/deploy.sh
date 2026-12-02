@@ -9,7 +9,7 @@
 # shellcheck disable=SC2034
 
 readonly VPS_GH_REPO='MHSanaei/3x-ui'
-readonly VPS_GH_API="https://api.github.com/repos/$VPS_GH_REPO"
+readonly VPS_GH_GIT="https://github.com/$VPS_GH_REPO.git"
 readonly VPS_GH_RAW="https://raw.githubusercontent.com/$VPS_GH_REPO"
 readonly VPS_GH_RELEASE="https://github.com/$VPS_GH_REPO/releases/download"
 readonly VPS_XUI_ARCHIVE='x-ui-linux-amd64.tar.gz'
@@ -81,26 +81,38 @@ fetch() {
     --max-time "$VPS_FETCH_TIMEOUT" --output "$2" -- "$1" 2>/dev/null
 }
 
-# xui_tag_commit: the commit that the pinned tag points to, from the GitHub
-# API. An annotated tag is followed to its commit.
+# xui_tag_commit FILE: the commit that the pinned tag points to, from the ref
+# advertisement of the git protocol, saved in FILE (detailed design 16.1,
+# requirements D55). Unlike the REST API it does not count against the 60
+# unauthenticated requests per hour per address. An annotated tag is taken
+# peeled (^{}). On failure prints "HTTP <status>" when the status is 400 or
+# above, and returns 1.
 xui_tag_commit() {
-  local json type sha i
-  json="$(curl -q --fail --silent --proto '=https' --connect-timeout 15 --max-time "$VPS_API_TIMEOUT" \
-    -H 'Accept: application/vnd.github+json' -- "$VPS_GH_API/git/ref/tags/$VPS_PIN_XUI_TAG" 2>/dev/null)" ||
-    return 1
-  for i in 1 2; do
-    type="$(jq -r '.object.type // empty' <<<"$json" 2>/dev/null)" || return 1
-    sha="$(jq -r '.object.sha // empty' <<<"$json" 2>/dev/null)" || return 1
-    [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
-    if [ "$type" = commit ]; then
-      printf '%s\n' "$sha"
-      return 0
+  local file="$1" want=" refs/tags/$VPS_PIN_XUI_TAG" code line sha='' peeled=''
+  if ! code="$(curl -q --fail --silent --proto '=https' --connect-timeout 15 --max-time "$VPS_API_TIMEOUT" \
+    --output "$file" --write-out '%{http_code}' -- "$VPS_GH_GIT/info/refs?service=git-upload-pack" 2>/dev/null)"; then
+    if [[ "$code" =~ ^[45][0-9][0-9]$ ]]; then
+      printf 'HTTP %s\n' "$code"
     fi
-    [ "$type" = tag ] && [ "$i" -eq 1 ] || return 1
-    json="$(curl -q --fail --silent --proto '=https' --connect-timeout 15 --max-time "$VPS_API_TIMEOUT" \
-      -H 'Accept: application/vnd.github+json' -- "$VPS_GH_API/git/tags/$sha" 2>/dev/null)" || return 1
-  done
-  return 1
+    return 1
+  fi
+  [ "$(head -c 30 -- "$file")" = '001e# service=git-upload-pack' ] || return 1
+  while IFS= read -r line; do
+    [[ "$line" =~ ^([0-9a-f]{4})([0-9a-f]{40})(" refs/tags/".*)$ ]] || continue
+    case "${BASH_REMATCH[3]}" in
+      "$want" | "$want^{}") ;;
+      *) continue ;;
+    esac
+    # The pkt-line length counts its own four digits and the newline.
+    [ "$((16#${BASH_REMATCH[1]}))" -eq "$((${#line} + 1))" ] || return 1
+    if [ "${BASH_REMATCH[3]}" = "$want" ]; then
+      sha="${BASH_REMATCH[2]}"
+    else
+      peeled="${BASH_REMATCH[2]}"
+    fi
+  done < <(LC_ALL=C grep -a -F -- "$want" "$file")
+  [ -n "$sha" ] || return 1
+  printf '%s\n' "${peeled:-$sha}"
 }
 
 # fetch_item ID URL FILE SHA256 [SIZE]: download and compare with the pin.
@@ -139,8 +151,8 @@ deploy_prefetch() {
   script_pin="$(pin_sha256_of "$VPS_XUI_SCRIPT")"
   VPS_PREFETCH_DIR="$VPS_TMP/prefetch"
   mkdir -m 0700 -- "$VPS_PREFETCH_DIR"
-  if ! commit="$(xui_tag_commit)"; then
-    report FAIL fetch.tag "无法从 GitHub 读取 $VPS_PIN_XUI_TAG 指向的提交"
+  if ! commit="$(xui_tag_commit "$VPS_PREFETCH_DIR/refs")"; then
+    report FAIL fetch.tag "无法从 GitHub 读取 $VPS_PIN_XUI_TAG 指向的提交${commit:+（$commit）}"
   elif [ "$commit" != "$VPS_PIN_XUI_COMMIT" ]; then
     report FAIL fetch.tag "$VPS_PIN_XUI_TAG 指向的提交不是固定的 $VPS_PIN_XUI_COMMIT（tag 可能被移动）"
   else
