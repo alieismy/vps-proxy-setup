@@ -845,14 +845,16 @@ p256_driver() {
 }
 
 # target_case NAME RC CMD_ARGS...: target-check between snapshots; only its
-# result file may change.
+# result file may change, and what TARGET_CASE_ALLOW (a regex for the lines of
+# the snapshot diff) names.
+TARGET_CASE_ALLOW=''
 target_case() {
   local name="$1" rc="$2"
   shift 2
   observe_begin "$name"
   capture "$name" "$TOOL" target-check "$@"
   # The two directories and the result file; any other file there is a change.
-  observe_end "$name" '/etc/vps-proxy-setup(/target-check(/target\.example)?)?( |$)'
+  observe_end "$name" "/etc/vps-proxy-setup(/target-check(/target\.example)?)?( |\$)${TARGET_CASE_ALLOW:+|$TARGET_CASE_ALLOW}"
   expect_rc "$name" "$rc"
   expect_clean "$name"
   if grep -qF '本次未更新' "$phase_dir/$name.err"; then

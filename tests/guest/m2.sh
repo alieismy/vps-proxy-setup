@@ -2770,11 +2770,30 @@ phase_vt31_ipv6() {
 # the IPv6 stand-in also serves TLS on 443 and target.example gets its
 # address; then instead GUEST6_EXTRA, which fr13_one_address took from the
 # guest, on the stand-in's veth without a service.
+#
+# On this overlay, unconnected UDP sockets on a wildcard address and an
+# ephemeral port open and close in the guest's namespace during the second
+# case; they are already in its first snapshot, before target-check starts
+# (runs 46849784961 and 46855114558), and their owner is not known.
+# target-check sends no UDP (the capture of VT-80 in m1-preflight). The
+# comparison allows such sockets in this phase only; a sampler keeps their
+# process names, and one held by target-check or a command it runs fails.
 phase_vt80_ipv6() {
-  local openai anthropic
+  local openai anthropic sampler
   openai="$(geo_pick site openai)"
   anthropic="$(geo_pick site anthropic)"
   fr13_one_address
+  TARGET_CASE_ALLOW='^[-+]udp (0\.0\.0\.0|\[::\]|\*):(3[2-9]|[45][0-9]|60)[0-9]{3}$'
+  (
+    while :; do
+      # The columns of the snapshot's listener list: netid first, local address fifth.
+      ss -Hltnup 2>/dev/null | T="$(date +%T)" awk '$1 == "udp" { n = split($5, a, ":"); p = a[n] + 0
+        if (p >= 32768 && $5 ~ /^(0\.0\.0\.0|\[::\]|\*):/) {
+          name = $0; sub(/.*users:\(\("/, "", name); sub(/".*/, "", name); print ENVIRON["T"], $5, name } }'
+      sleep 0.5
+    done
+  ) >"$phase_dir/vt80-ipv6-udp.txt" 2>/dev/null &
+  sampler=$!
   standin strict --listen6 "$STANDIN6" --udp-port "$UDP_ECHO_PORT" --host "$openai" --host "$anthropic" --tls6
   fr13_hosts target.example 6
   target_case vt80-ipv6 0 target.example
@@ -2788,6 +2807,12 @@ phase_vt80_ipv6() {
   target_case vt80-ipv6-none 1 target.example
   fr13_hosts target.example
   ip -n vpsns-standin -6 addr del "$GUEST6_EXTRA/64" dev eth0
+  kill "$sampler"
+  wait "$sampler" 2>/dev/null || true
+  TARGET_CASE_ALLOW=''
+  if grep -E ' (bash|vps-proxy-setu[a-z]*|openssl|curl|getent|timeout)$' "$phase_dir/vt80-ipv6-udp.txt"; then
+    fail 'VT-80: target-check or a command it runs held a UDP socket'
+  fi
   standin strict --listen6 "$STANDIN6" --udp-port "$UDP_ECHO_PORT" --host "$openai" --host "$anthropic"
   expect_fails vt80-ipv6-none tls.handshake
   expect_text vt80-ipv6-none "$GUEST6_EXTRA FAIL：5 次只提供 X25519 的 TLS 握手全部失败"
