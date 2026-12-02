@@ -81,7 +81,7 @@ The items below come from vps-hardening's approved requirements ([§7.2](https:/
 
 ## Project status
 
-- **Documents**: requirements v1.8, solution design v1.8, verification plan v1.5 and detailed design v1.2 are approved; the last three were revised for the direct REALITY target, the blocking of traffic to China, the admin-named target and sniffing on the REALITY inbound, and the M2 implementation is reworked to match. The contracts are implemented and verified milestone by milestone.
+- **Documents**: requirements v1.8, solution design v1.8, verification plan v1.5 and detailed design v1.2 are approved; the last three were revised for the direct REALITY target, the blocking of traffic to China, the admin-named target and sniffing on the REALITY inbound, and the M2 implementation is reworked to match. Detailed design v1.3 changes only how `deploy` reads the pinned tag: from the git protocol's ref advertisement instead of the REST API (D55). The contracts are implemented and verified milestone by milestone.
 - **Implementation**: milestones M1 to M5. M1 is implemented and passes in the CI virtual machines; M2 (first deployment) is not finished; there is no release yet.
 - **Acceptance**: the real Tunnel, a real target and the three clients are to be accepted on a test VPS, which needs separate authorization and has not been done.
 
