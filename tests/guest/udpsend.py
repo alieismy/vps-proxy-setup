@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """UDP test client of the FR-13 cases (verification plan 4.5): datagrams
-through a SOCKS5 proxy (RFC 1928, UDP ASSOCIATE, no authentication) to HOST
-as a domain name, never resolved here, so that the proxy decides what to do
-with the name. Each datagram carries its own payload; echoes are counted by
-payload. Prints one JSON line: host, port, sent, echoed and an error, if any.
+through a SOCKS5 proxy (RFC 1928, UDP ASSOCIATE, no authentication) to HOST.
+A name is sent as a domain name, never resolved here, so that the proxy
+decides what to do with it; an IP literal is sent as an address. Each
+datagram carries its own payload, or with --payload the bytes of that file
+each time; echoes are counted by payload. Prints one JSON line: host, port,
+sent, echoed and an error, if any.
 
   udpsend.py --proxy 127.0.0.1:7890 --host NAME --port 7 --count 10
+  udpsend.py --proxy 127.0.0.1:7890 --host 198.51.100.2 --port 7 --count 3 --payload initial.bin
 """
 import argparse
+import ipaddress
 import json
 import secrets
 import socket
@@ -70,16 +74,27 @@ def main():
     parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--count', type=int, default=10)
     parser.add_argument('--wait', type=float, default=5, help='seconds to wait for echoes after the last send')
+    parser.add_argument('--payload', help='a file whose bytes every datagram carries')
     args = parser.parse_args()
     proxy_host, _, proxy_port = args.proxy.rpartition(':')
     result = {'host': args.host, 'port': args.port, 'sent': 0, 'echoed': 0}
-    payloads = {f'vps-udp {i} {secrets.token_hex(8)}'.encode() for i in range(args.count)}
+    if args.payload:
+        with open(args.payload, 'rb') as f:
+            sends = [f.read()] * args.count
+    else:
+        sends = sorted({f'vps-udp {i} {secrets.token_hex(8)}'.encode() for i in range(args.count)})
+    payloads = set(sends)
     try:
         control, relay = associate((proxy_host, int(proxy_port)))
-        name = args.host.encode('ascii')
-        header = b'\x00\x00\x00\x03' + bytes([len(name)]) + name + struct.pack('!H', args.port)
+        try:
+            literal = ipaddress.ip_address(args.host)
+            address = bytes([1 if literal.version == 4 else 4]) + literal.packed
+        except ValueError:
+            name = args.host.encode('ascii')
+            address = b'\x03' + bytes([len(name)]) + name
+        header = b'\x00\x00\x00' + address + struct.pack('!H', args.port)
         with control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-            for payload in sorted(payloads):
+            for payload in sends:
                 udp.sendto(header + payload, relay)
                 result['sent'] += 1
                 time.sleep(0.1)

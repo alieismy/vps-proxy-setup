@@ -116,12 +116,12 @@ SUITE_FIXTURES = {'m2-sni': MIHOMO, 'm2-fr13': MIHOMO, 'm2-users': MIHOMO}
 # design is corrected from the archived baseline.
 BASELINE = {
     'PASS': 'root platform deps xui.version xui.files xui.unit xui.env xui.service xui.ipl xui.db panel.listen '
-            'routing.outbounds clients.limit-ip sub.enable sub.cert sub.paths sub.json sub.info-node sub.updates '
+            'clients.limit-ip sub.enable sub.cert sub.paths sub.json sub.info-node sub.updates '
             'listen.api listen.metrics secrets.handoff absent.acme absent.cf-credentials hardening.verify',
-    'FAIL': 'inbounds.set sub.listen sub.domain sub.uri sub.clash sub.remark listen.reality listen.forwarder '
-            'listen.sub secrets.install-result record.consistent cfd.files cfd.unit cfd.service cfd.autoupdate '
-            'cfd.token cfd.metrics cfd.ready cfd.routes',
-    'SKIP': 'reality.settings reality.share reality.hosts forwarder.settings routing.rules routing.ai-ipv6 '
+    'FAIL': 'inbounds.set sub.listen sub.domain sub.uri sub.clash sub.remark routing.rules routing.outbounds '
+            'listen.reality listen.sub secrets.install-result record.consistent cfd.files cfd.unit cfd.service '
+            'cfd.autoupdate cfd.token cfd.metrics cfd.ready cfd.routes',
+    'SKIP': 'reality.settings reality.share reality.hosts routing.ai-ipv6 '
             'ipv6.egress clients.count clients.flow sub.rules state.perms',
     'WARN': 'secrets.api-tokens',
 }
@@ -150,9 +150,9 @@ INJECTIONS = {
 # archived baseline as at M1.
 M2_BASELINE = {
     'PASS': 'root platform deps xui.version xui.files xui.unit xui.env xui.service xui.ipl xui.db panel.listen '
-            'inbounds.set reality.settings reality.share reality.hosts forwarder.settings routing.rules '
+            'inbounds.set reality.settings reality.share reality.hosts routing.rules '
             'routing.outbounds clients.flow clients.limit-ip sub.enable sub.listen sub.cert sub.domain sub.uri '
-            'sub.paths sub.clash sub.json sub.info-node sub.updates sub.remark listen.reality listen.forwarder '
+            'sub.paths sub.clash sub.json sub.info-node sub.updates sub.remark listen.reality '
             'listen.sub listen.api listen.metrics secrets.install-result secrets.api-tokens absent.acme '
             'absent.cf-credentials state.perms record.consistent hardening.verify',
     'FAIL': 'cfd.files cfd.unit cfd.service cfd.autoupdate cfd.token cfd.metrics cfd.ready cfd.routes',
@@ -169,11 +169,10 @@ M2_INJECTIONS = {
     'share-host': {'reality.share', 'record.consistent'},
     'exclude-sub': {'reality.share'},
     'host-domain': {'reality.hosts'},
-    'forwarder-dest': {'forwarder.settings'},
-    'forwarder-target': {'forwarder.settings'},
-    'forwarder-listen': {'inbounds.set', 'listen.forwarder'},
-    'rules-order': {'routing.rules'},
+    'reality-target': {'reality.settings'},
+    'sniff-route-only': {'reality.settings'},
     'rules-cn': {'routing.rules'},
+    'final-cn': {'routing.outbounds'},
     'outbound-blocked': {'routing.outbounds'},
     'api-listen': {'listen.api'},
     'metrics-listen': {'listen.metrics'},
@@ -213,10 +212,12 @@ FR13_EXTRA = moved(FR13_BASELINE, {'ipv6.egress': 'WARN'})
 FR13_NOIPV6 = moved(FR13_BASELINE, {'ipv6.egress': 'FAIL'})
 VT33_ADDED = moved(M2_BASELINE, {'routing.ai-ipv6': 'FAIL'})
 # The FR-13 part of VT-71 (detailed design 9.11): each injection fails only
-# the FR-13 routing item, against the check of VT-32.
+# the FR-13 routing item, against the check of VT-32; with ai-ipv6 moved ahead
+# of direct, routing.outbounds fails too.
 FR13_INJECTIONS = {name: {'routing.ai-ipv6'} for name in (
     'ai-strategy', 'ai-send-through', 'ai-happy-eyeballs', 'ai-final-rules', 'ai-inbound-tag', 'ai-category',
-    'ai-rule-last', 'ai-outbound-first', 'ai-dns')}
+    'ai-rule-last', 'ai-dns')}
+FR13_INJECTIONS['ai-outbound-first'] = {'routing.ai-ipv6', 'routing.outbounds'}
 REPORT_LINE = re.compile(r'^\[(PASS|FAIL|WARN|SKIP|INFO)\] (\S+)', re.M)
 
 
@@ -844,7 +845,8 @@ def m2_fr13(ctx, main):
     with Guest(ctx, 'fr13-cases', ctx.overlay(disk, 'fr13-cases.qcow2')) as guest:
         guest.phase('fr13-boot', required=True, script='m2.sh')
         guest.phase('fr13-prep', required=True, script='m2.sh')
-        for name in ('vt32', 'vt32-udp', 'vt33', 'vt34', 'vt20', 'vt23', 'vt24', 'vt25', 'vt26', 'vt30', 'vt31'):
+        for name in ('vt32', 'vt32-udp', 'vt32-sniff', 'vt33', 'vt34', 'vt20', 'vt23', 'vt24', 'vt25', 'vt26', 'vt30',
+                     'vt31', 'vt31-ipv6'):
             guest.phase(name, script='m2.sh')
         guest.poweroff()
     out = ctx.evidence / 'fr13-cases/guest/vt32'

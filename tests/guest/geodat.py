@@ -6,7 +6,8 @@ files hold, so the repository names none of them.
   geodat.py site FILE CODE   the first domain of type Domain or Full in the
                              list CODE of a geosite.dat
   geodat.py ip FILE CODE     the second address of the first IPv4 block of
-                             the list CODE of a geoip.dat
+                             at most /30 in the list CODE of a geoip.dat
+  geodat.py ip6 FILE CODE    the same for the first IPv6 block of at most /126
 
 Codes compare without case, as the core does. The files are the GeoSiteList
 and GeoIPList messages of Xray-core v26.10.21 (common/geodata/geodat.proto);
@@ -78,7 +79,7 @@ def site(path, code):
     return None
 
 
-def ip(path, code):
+def ip(path, code, size=4, longest=30):
     found = entry(path, code)
     if found is None or any(n == 3 and v for n, v in found):
         return None
@@ -87,16 +88,21 @@ def ip(path, code):
             continue
         cidr = dict(fields(value))
         address, prefix = cidr.get(1, b''), cidr.get(2, 0)
-        if isinstance(address, bytes) and len(address) == 4 and isinstance(prefix, int) and prefix <= 30:
+        if isinstance(address, bytes) and len(address) == size and isinstance(prefix, int) and prefix <= longest:
             network = ipaddress.ip_network((address, prefix), strict=False)
             return str(network.network_address + 1)
     return None
 
 
+def ip6(path, code):
+    return ip(path, code, 16, 126)
+
+
 def main():
-    if len(sys.argv) != 4 or sys.argv[1] not in ('site', 'ip'):
-        sys.exit('usage: geodat.py site|ip FILE CODE')
-    result = (site if sys.argv[1] == 'site' else ip)(sys.argv[2], sys.argv[3])
+    kinds = {'site': site, 'ip': ip, 'ip6': ip6}
+    if len(sys.argv) != 4 or sys.argv[1] not in kinds:
+        sys.exit('usage: geodat.py site|ip|ip6 FILE CODE')
+    result = kinds[sys.argv[1]](sys.argv[2], sys.argv[3])
     if result is None:
         sys.exit(1)
     print(result)

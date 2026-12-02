@@ -14,8 +14,8 @@ readonly VPS_RULES_FILE_NAME=clash-rules.yaml
 readonly VPS_CFD_UNIT_NAME=vps-proxy-setup-cloudflared.service
 
 # Judgements of the database items on one snapshot (detailed design 4.2).
-# Output: an object from item ID to [LEVEL, MESSAGE], plus "_panel" and
-# "_fwd_port" for the items that also need ss.
+# Output: an object from item ID to [LEVEL, MESSAGE], plus "_panel" for the
+# item that also needs ss.
 # shellcheck disable=SC2016 # a jq program; the $names are jq variables
 readonly VPS_CHECK_JQ='
 def v($l; $m): [$l, $m];
@@ -46,31 +46,27 @@ def flag($k; $want; $ok): bval($k) as $b
 
 $snap.inbounds as $inb |
 ([ $inb[] | select(.protocol == "vless" and .port == 443) ] | if length == 1 then .[0] else null end) as $r |
-([ $inb[] | select(.protocol == "tunnel") ] | if length == 1 then .[0] else null end) as $f |
 $snap.template as $t |
 (if $t.n == 0 then $default_outbounds else ($t.outbounds // []) end) as $obs |
 (if $t.n > 0 and $t.valid == 1 and ($t.rules | type) == "array" then $t.rules else [] end) as $rules_all |
 ([ $rules_all[] | select((type == "object" and .enabled == false) | not) ]) as $rules |
 "没有 REALITY 入站（由 inbounds.set 报告）" as $no_r |
-"没有转发入站（由 inbounds.set 报告）" as $no_f |
 ($r.r_serverNames[0]? // null) as $sni |
 
 {
 "_panel": {"listen": sval("webListen"), "port": ival("webPort")},
-"_fwd_port": ($f.port // null),
 "_sub_domain": (sval("subDomain") | if hostname_ok(2) then . else "" end),
 
 "inbounds.set":
-  ((($inb | length) == 2
-    and ([ $inb[] | select(.protocol == "vless" and .port == 443 and .listen == "" and .enable == 1 and .node_id == null) ] | length) == 1
-    and ([ $inb[] | select(.protocol == "tunnel" and .listen == "127.0.0.1" and .enable == 1 and .node_id == null) ] | length) == 1) as $ok
-  | if $ok then v("PASS"; "REALITY 入站（vless/443，所有地址）和转发入站（tunnel，127.0.0.1）各一个，都已启用")
+  ((($inb | length) == 1
+    and ([ $inb[] | select(.protocol == "vless" and .port == 443 and .listen == "" and .enable == 1 and .node_id == null) ] | length) == 1) as $ok
+  | if $ok then v("PASS"; "只有 REALITY 入站（vless/443，所有地址），已启用")
     elif ($inb | length) == 0 then v("FAIL"; "没有入站")
     else v("FAIL"; "入站不符合：\($inb | map("\(.protocol)/\(.port)") | join("，"))") end),
 
 "reality.settings":
-  (if $r == null then v("SKIP"; $no_r) elif $f == null then v("SKIP"; $no_f)
-   else ("127.0.0.1:\($f.port)") as $want | verdict([
+  (if $r == null then v("SKIP"; $no_r)
+   else ("\($sni // ""):443") as $want | verdict([
      (if $r.stream_valid != 1 then "streamSettings 不是有效的 JSON" else empty end),
      (if $r.network != "tcp" then "network 不是 tcp" else empty end),
      (if $r.security != "reality" then "security 不是 reality" else empty end),
@@ -84,8 +80,15 @@ $snap.template as $t |
      (if $r.r_fingerprint != "chrome" then "settings.fingerprint 不是 chrome" else empty end),
      (if $r.r_xver != null and $r.r_xver != 0 then "xver 不是 0" else empty end),
      (if $r.decryption != "none" then "decryption 不是 none" else empty end),
-     (if $r.disable_flow != 0 then "disable_flow 不是 0" else empty end)
-   ]; "REALITY 设置符合方案设计第 7.4 节") end),
+     (if $r.disable_flow != 0 then "disable_flow 不是 0" else empty end),
+     (if $r.sniff_valid != 1 or $r.sniff_enabled != true then "sniffing 未启用" else empty end),
+     (if ($r.sniff_dest | type) != "array" or ($r.sniff_dest | sort) != ["http", "quic", "tls"]
+      then "sniffing 的 destOverride 不是 http、tls、quic" else empty end),
+     (if ($r.sniff_routeOnly // false) != false or ($r.sniff_metadataOnly // false) != false
+      then "sniffing 的 routeOnly 或 metadataOnly 不是假" else empty end),
+     (if ($r.sniff_ipsExcluded // []) != [] or ($r.sniff_domainsExcluded // []) != []
+      then "sniffing 有排除的 IP 或域名" else empty end)
+   ]; "REALITY 设置符合方案设计第 7.4 节：target 为 \($want)，开嗅探") end),
 
 "reality.share":
   (if $r == null then v("SKIP"; $no_r) else verdict([
@@ -101,49 +104,29 @@ $snap.template as $t |
    | if ($bad | length) == 0 then v("PASS"; "未停用的主机 \($hs | length) 个，没有不合规的")
      else v("FAIL"; "未停用的主机中有 \($bad | length) 个地址不是 IP 字面量或打开了 mihomo_x25519") end end),
 
-"forwarder.settings":
-  (if $f == null then v("SKIP"; $no_f) elif $r == null then v("SKIP"; $no_r)
-   else (($r.r_target // $r.r_dest // "") | tostring | split(":") | last | tonumber? // null) as $tp
-   | verdict([
-     (if $tp == null or $f.port != $tp then "端口不等于 REALITY target 中的端口" else empty end),
-     (if $f.settings_valid != 1 then "settings 不是有效的 JSON" else empty end),
-     (if ($f.address_t != null) == ($f.rewriteAddress_t != null) then "rewriteAddress 和旧名 address 须恰有一个"
-      elif (($f.rewriteAddress // $f.address) != "127.0.0.1") then "rewriteAddress 不是 127.0.0.1" else empty end),
-     (if ($f.port_t != null) == ($f.rewritePort_t != null) then "rewritePort 和旧名 port 须恰有一个"
-      elif (($f.rewritePort // $f.port_v) != 443) then "rewritePort 不是 443" else empty end),
-     (if $f.network_t != null and $f.allowedNetwork_t != null then "allowedNetwork 和旧名 network 至多一个"
-      elif (($f.allowedNetwork // $f.network_v // "tcp") != "tcp") then "allowedNetwork 不是 tcp" else empty end),
-     (if ($f.followRedirect // false) != false then "followRedirect 不是假" else empty end),
-     (if $f.sniff_valid != 1 or $f.sniff_enabled != true then "sniffing 未启用" else empty end),
-     (if $f.sniff_dest != ["tls"] then "destOverride 不是 [\"tls\"]" else empty end),
-     (if ($f.sniff_routeOnly // false) != false or ($f.sniff_metadataOnly // false) != false
-      then "routeOnly 或 metadataOnly 不是假" else empty end),
-     (if ($f.security // "none") != "none" then "转发入站有传输层安全" else empty end)
-   ]; "转发入站只在嗅探到 TLS 时改写到 127.0.0.1:443") end),
-
 "routing.rules":
-  (if $r == null then v("SKIP"; $no_r) elif $f == null then v("SKIP"; $no_f)
-   elif $t.n == 0 then v("FAIL"; "设置表中没有 xrayTemplateConfig（模板仍是默认值）")
+  (if $t.n == 0 then v("FAIL"; "设置表中没有 xrayTemplateConfig（模板仍是默认值）")
    elif $t.valid != 1 then v("FAIL"; "xrayTemplateConfig 不是有效的 JSON")
    elif $t.domainStrategy_type != null and $t.domainStrategy != "AsIs" then v("FAIL"; "routing.domainStrategy 不是 AsIs")
    elif ($t.rules | type) != "array" then v("FAIL"; "模板中没有 routing.rules")
-   else [ {"inboundTag": [$f.tag], "domain": ["full:\($sni)"], "outboundTag": "direct"},
-          {"inboundTag": [$f.tag], "outboundTag": "blocked"},
-          {"inboundTag": [$r.tag], "domain": ["geosite:cn"], "outboundTag": "blocked"},
-          {"inboundTag": [$r.tag], "ip": ["geoip:cn"], "outboundTag": "blocked"} ] as $want
-   | [ range(0; 4) as $i | select(($rules[$i + 1] | norm_rule) != $want[$i]) | $i + 1 | tostring ] as $bad
-   | verdict([
-     (if $rules[0] | api_rule | not then "第一条规则不是 api 规则（3X-UI 保存模板时把它固定在第一条）" else empty end),
-     (if ($bad | length) > 0 then "api 规则之后的第 \($bad | join("、")) 条不是方案设计第 7.4 节的对应规则" else empty end)
-   ]; "第一条是 api 规则，其后依次是方案设计第 7.4 节的规则 1～4") end),
+   else [ $rules[] | select((type == "object" and .outboundTag == "ai-ipv6") | not) | norm_rule
+          | if (.inboundTag? | type) == "string" then .inboundTag = [.inboundTag] else . end ] as $got
+   | if $got == $default_rules then v("PASS"; "去掉 FR-13 的规则之后，依次是 api 规则和默认模板的两条规则")
+     elif ($got[0] | api_rule | not) then v("FAIL"; "第一条规则不是 api 规则（3X-UI 保存模板时把它固定在第一条）")
+     else v("FAIL"; "去掉停用的规则和 FR-13 的规则之后，不是依次为 api 规则、geoip:private → blocked、bittorrent → blocked（现有 \($got | length) 条）") end end),
 
 "routing.outbounds":
   (if $t.n > 0 and $t.valid != 1 then v("FAIL"; "xrayTemplateConfig 不是有效的 JSON")
    elif $t.n > 0 and $t.outbounds_type != "array" then v("FAIL"; "模板中没有 outbounds 数组")
    else ([ $obs[] | select(.tag == "direct" and .protocol == "freedom") ] | length) as $d
    | ([ $obs[] | select(.tag == "blocked" and .protocol == "blackhole") ] | length) as $b
-   | if $d == 1 and $b == 1 then v("PASS"; "direct（freedom）和 blocked（blackhole）各一个\(if $t.n == 0 then "（默认模板）" else "" end)")
-     else v("FAIL"; "direct（freedom）有 \($d) 个、blocked（blackhole）有 \($b) 个，须各一个") end end),
+   | ([ $obs[] | select(.tag == "direct") ][0].finalRules) as $dfr
+   | verdict([
+     (if $d != 1 or $b != 1 then "direct（freedom）有 \($d) 个、blocked（blackhole）有 \($b) 个，须各一个" else empty end),
+     (if ($obs[0].tag // null) != "direct" then "第一个出站不是 direct" else empty end),
+     (if ($dfr | type) != "array" or ($dfr | length) < 3 or $dfr[-3:] != $final_rules
+      then "direct 的 finalRules 最后三条不是私有地址屏蔽、geoip:cn 屏蔽和放行" else empty end)
+   ]; "direct（freedom）是第一个出站，finalRules 屏蔽私有地址和 geoip:cn；blocked（blackhole）一个\(if $t.n == 0 then "（默认模板）" else "" end)") end),
 
 "routing.ai-ipv6":
   (if $rec == null or (($rec.ipv6_ai_egress // "") | IN("on", "off") | not)
@@ -156,7 +139,7 @@ $snap.template as $t |
      elif $r == null then v("SKIP"; $no_r)
      elif $t.n > 0 and $t.valid != 1 then v("FAIL"; "xrayTemplateConfig 不是有效的 JSON")
      else ([ $obs[] | select(.tag == "direct") ][0].finalRules) as $dfr
-     | ($rules[5] | norm_rule) as $r6
+     | ($rules[1] | norm_rule) as $r2
      | verdict([
        (if ($ai | length) != 1 then "标签为 ai-ipv6 的出站不正好一个"
         else $ai[0] as $o
@@ -166,12 +149,12 @@ $snap.template as $t |
           (if $o.streamSettings != {"sockopt": {"domainStrategy": "ForceIPv6v4"}} then "ai-ipv6 出站的 streamSettings 不是只有 sockopt.domainStrategy=ForceIPv6v4" else empty end)
         end),
        (if ($obs[0].tag // null) != "direct" then "第一个出站不是 direct" else empty end),
-       (if ($r6 | type) != "object" or ($r6 | del(.domain)) != {"inboundTag": [$r.tag], "outboundTag": "ai-ipv6"}
-          or ($r6.domain | type) != "array" or ($r6.domain | sort) != ["geosite:anthropic", "geosite:openai"]
-        then "第六条规则（api 规则和规则 1～4 之后）不是 REALITY 入站的 geosite:openai、geosite:anthropic 到 ai-ipv6" else empty end),
+       (if ($r2 | type) != "object" or ($r2 | del(.domain)) != {"inboundTag": [$r.tag], "outboundTag": "ai-ipv6"}
+          or ($r2.domain | type) != "array" or ($r2.domain | sort) != ["geosite:anthropic", "geosite:openai"]
+        then "第二条规则（api 规则之后）不是 REALITY 入站的 geosite:openai、geosite:anthropic 到 ai-ipv6" else empty end),
        (if ([ $rules[] | select(.outboundTag? == "ai-ipv6") ] | length) > 1 then "还有别的规则指向 ai-ipv6" else empty end),
        (if $t.has_dns == 1 then "模板中有 dns" else empty end)
-     ]; "ai-ipv6 出站和第六条规则符合详细设计第 4.4 节（只核对配置，不核对私有地址屏蔽的内容）") end end),
+     ]; "ai-ipv6 出站和第二条规则符合详细设计第 4.4 节（只核对配置，不核对屏蔽的内容）") end end),
 
 "clients.count":
   (if $r == null then v("SKIP"; $no_r)
@@ -257,6 +240,15 @@ readonly VPS_XUI_DEFAULT_OUTBOUNDS='[{"tag":"direct","protocol":"freedom",
 "keys":["protocol","settings","tag"],"settings_keys":["finalRules"],
 "finalRules":[{"action":"block","ip":["geoip:private"]},{"action":"allow"}],"streamSettings":null},
 {"tag":"blocked","protocol":"blackhole","keys":null,"settings_keys":null,"finalRules":null,"streamSettings":null}]'
+# The rules of that template after the api rule, which every template save
+# keeps first (14), normalized as norm_rule does; deploy adds none
+# (requirements D47).
+readonly VPS_XUI_DEFAULT_RULES='[{"inboundTag":["api"],"outboundTag":"api"},
+{"ip":["geoip:private"],"outboundTag":"blocked"},{"outboundTag":"blocked","protocol":["bittorrent"]}]'
+# The last three finalRules of direct, and of ai-ipv6, that deploy writes
+# (4.2 routing.outbounds, requirements D48).
+readonly VPS_FINAL_RULES='[{"action":"block","ip":["geoip:private"]},{"action":"block","ip":["geoip:cn"]},
+{"action":"allow"}]'
 
 # Parsed deploy record as JSON, or nothing; VPS_REASON says why.
 VPS_RECORD_JSON=''
@@ -406,7 +398,7 @@ ck_xui_env_service_ipl() {
 }
 
 # Database items as SKIP when the snapshot is unusable (FR-07, VT-73).
-VPS_DB_ITEMS=(panel.listen inbounds.set reality.settings reality.share reality.hosts forwarder.settings \
+VPS_DB_ITEMS=(panel.listen inbounds.set reality.settings reality.share reality.hosts \
   routing.rules routing.outbounds routing.ai-ipv6 clients.count clients.flow clients.limit-ip \
   sub.enable sub.listen sub.cert sub.domain sub.uri sub.paths sub.clash sub.rules sub.json sub.info-node \
   sub.updates sub.remark)
@@ -715,7 +707,7 @@ ck_cfd_routes() {
 }
 
 cmd_check() {
-  local id rules_hex='null' share_rules status forwarder_port
+  local id rules_hex='null' share_rules status
   [ "$#" -eq 0 ] || usage_error 'check 不接受参数'
   check_root_gate
   check_platform_gate
@@ -743,7 +735,8 @@ cmd_check() {
       rules_hex="\"$(od -An -v -tx1 -- "$share_rules" | tr -d ' \n' | tr 'a-f' 'A-F')\""
     fi
     VPS_VERDICTS="$(jq -c -n --argjson snap "$VPS_XUI_SNAPSHOT" --argjson defaults "$VPS_XUI_DEFAULTS" \
-      --argjson default_outbounds "$VPS_XUI_DEFAULT_OUTBOUNDS" --argjson rules_hex "$rules_hex" \
+      --argjson default_outbounds "$VPS_XUI_DEFAULT_OUTBOUNDS" --argjson default_rules "$VPS_XUI_DEFAULT_RULES" \
+      --argjson final_rules "$VPS_FINAL_RULES" --argjson rules_hex "$rules_hex" \
       --argjson rec "${VPS_RECORD_JSON:-null}" "$VPS_CHECK_JQ")" || internal_error '数据库检查项的判定失败'
     VPS_DB_OK=1
     report PASS xui.db '数据库只读快照有效'
@@ -771,9 +764,6 @@ cmd_check() {
   done
 
   ck_listen_reality
-  forwarder_port="$(jq -r '._fwd_port // empty' <<<"$VPS_VERDICTS")"
-  is_port "$forwarder_port" || forwarder_port="$VPS_PORT_FORWARDER"
-  loopback_item listen.forwarder "$forwarder_port" '转发入站'
   loopback_item listen.sub "$VPS_PORT_SUB" '订阅服务'
   loopback_item listen.api "$VPS_PORT_XUI_API" '3X-UI 的 api 入站'
   loopback_item listen.metrics "$VPS_PORT_XRAY_METRICS" 'Xray metrics'

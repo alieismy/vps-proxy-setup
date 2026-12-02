@@ -51,7 +51,8 @@ deploy_confirm() {
     printf '  - 从 GitHub 取得 3X-UI %s 的安装器、发布包和 x-ui.sh，按固定的提交和摘要核对，不符就停止\n' "$VPS_PIN_XUI_TAG"
     printf '  - 以非交互方式运行安装器：面板端口 %s，不启用 IP Limit，SQLite，不配置 SSL；它会安装软件包并启动 x-ui\n' "$VPS_PANEL_PORT"
     printf '  - 核对所装的文件，把面板改为只监听 127.0.0.1 并重启\n'
-    printf '  - 写入订阅设置、REALITY 入站（target %s）、转发入站、路由和使用者\n' "${VPS_IN[target]}"
+    printf '  - 写入订阅设置、REALITY 入站（target %s:443，开嗅探）、Xray 模板（屏蔽 geoip:cn）和使用者\n' \
+      "${VPS_IN[target]}"
     printf '  - 重启面板，写交接文件 %s 和部署记录，撤销安装 token，删除安装结果和输入文件\n' "$VPS_HANDOFF_FILE"
     printf '不会开放端口，也不会改动 UFW。第 3 步起失败时不自动回滚，要按清理步骤处理。\n'
     printf '输入 yes 继续，其他输入取消：'
@@ -298,7 +299,6 @@ deploy_verify_install() {
 
 # --- Steps 5 and 6: the panel API (detailed design 15) ------------------------
 
-readonly VPS_FORWARDER_REMARK='vps-proxy-setup-forwarder'
 readonly VPS_AI_TAG='ai-ipv6'
 # Keys that step 6 writes, and the template. On a new install none of them is
 # in the settings table, so each has its built-in default. The subscription
@@ -333,8 +333,6 @@ VPS_API_HTTP=''
 VPS_API_OUT=''
 VPS_API_LIMIT=''
 # What step 6 created, for the step reports and the tests.
-VPS_FWD_ID=''
-VPS_FWD_TAG=''
 VPS_REALITY_ID=''
 VPS_REALITY_TAG=''
 VPS_DONE=()
@@ -658,20 +656,9 @@ deploy_write() {
   report PASS write.settings "订阅设置已写入并读回一致（订阅主机名 $sub_host，127.0.0.1:$VPS_PORT_SUB）"
   VPS_DONE+=('订阅设置')
 
-  # The loopback forwarder, then REALITY (17).
-  jq -n --arg remark "$VPS_FORWARDER_REMARK" '{enable: true, remark: $remark, listen: "127.0.0.1",
-    port: '"$VPS_PORT_FORWARDER"', protocol: "tunnel", expiryTime: 0, total: 0, nodeId: null,
-    settings: {rewriteAddress: "127.0.0.1", rewritePort: 443, allowedNetwork: "tcp", followRedirect: false},
-    streamSettings: {network: "tcp", security: "none", tcpSettings: {acceptProxyProtocol: false,
-      header: {type: "none"}}},
-    sniffing: {enabled: true, destOverride: ["tls"], metadataOnly: false, routeOnly: false}}' \
-    >"$VPS_TMP/forwarder.json"
-  inbound_add write.forwarder 转发入站 "$VPS_TMP/forwarder.json"
-  VPS_FWD_ID="$VPS_NEW_ID"
-  VPS_FWD_TAG="$VPS_NEW_TAG"
-  report PASS write.forwarder "转发入站已创建并读回一致（127.0.0.1:$VPS_PORT_FORWARDER，tag $VPS_FWD_TAG）"
-
-  # The shortId reaches jq on stdin, the keys from the private file (8, 15.1).
+  # REALITY with the target itself as its target (17, requirements D47) and
+  # sniffing on (requirements D52). The shortId reaches jq on stdin, the keys
+  # come from the private file (8, 15.1).
   printf '%s' "$sid" | jq -Rs --slurpfile k "$VPS_TMP/x25519.json" --arg remark "${VPS_IN[remark]}" \
     --arg target "$target" --arg node "${VPS_IN[node_ip]}" '. as $sid | {enable: true, remark: $remark,
     listen: "", port: '"$VPS_PORT_REALITY"', protocol: "vless", expiryTime: 0, total: 0, nodeId: null,
@@ -679,42 +666,40 @@ deploy_write() {
     settings: {clients: [], decryption: "none", encryption: "none"},
     streamSettings: {network: "tcp", security: "reality",
       tcpSettings: {acceptProxyProtocol: false, header: {type: "none"}},
-      realitySettings: {show: false, xver: 0, target: "127.0.0.1:'"$VPS_PORT_FORWARDER"'",
+      realitySettings: {show: false, xver: 0, target: ($target + ":443"),
         serverNames: [$target], privateKey: $k[0].obj.privateKey, shortIds: [$sid],
         settings: {publicKey: $k[0].obj.publicKey, fingerprint: "chrome", serverName: "", spiderX: "/"}}},
-    sniffing: {enabled: false}}' >"$VPS_TMP/reality.json"
+    sniffing: {enabled: true, destOverride: ["http", "tls", "quic"], metadataOnly: false, routeOnly: false,
+      ipsExcluded: [], domainsExcluded: []}}' >"$VPS_TMP/reality.json"
   sid=''
   inbound_add write.reality 'REALITY 入站' "$VPS_TMP/reality.json"
   VPS_REALITY_ID="$VPS_NEW_ID"
   VPS_REALITY_TAG="$VPS_NEW_TAG"
-  report PASS write.reality "REALITY 入站已创建并读回一致（443，target $target，tag $VPS_REALITY_TAG）"
+  report PASS write.reality "REALITY 入站已创建并读回一致（443，target $target:443，开嗅探，tag $VPS_REALITY_TAG）"
 
   deploy_write_template
   deploy_write_clients
 }
 
-# The routing of solution design 7.4 with the real tags, in front of the
-# template's own rules except the api rule; with FR-13 the outbound and rule
-# of 4.4. Every template save puts the rule api -> api first
-# (EnsureStatsRouting in internal/web/service/xray_setting.go at the fixed
-# commit), so the rules go right after it, where the save keeps them as sent;
-# that rule matches only the panel's own api inbound. Before the write, the
-# panel's own Xray must load the FR-13 rule (16.1 step 6, 14).
+# The template of 16.1 step 6: the finalRules of direct block private
+# addresses and geoip:cn, then allow (4.2 routing.outbounds, requirements D48);
+# no routing rule is added (requirements D47). With FR-13 the outbound of 4.4,
+# with the same finalRules, and its rule. Every template save puts the rule
+# api -> api first (EnsureStatsRouting in internal/web/service/xray_setting.go
+# at the fixed commit), so the FR-13 rule goes right after it, where the save
+# keeps it as sent; that rule matches only the panel's own api inbound. Before
+# the write, the panel's own Xray must load the FR-13 rule (16.1 step 6, 14).
 deploy_write_template() {
-  local target="${VPS_IN[target]}" ipv6="${VPS_IN[ipv6_ai_egress]}" rc=0 diff
-  jq --arg fwd "$VPS_FWD_TAG" --arg real "$VPS_REALITY_TAG" --arg target "$target" --arg ipv6 "$ipv6" \
-    --arg ai "$VPS_AI_TAG" '.xraySetting
-    | (.outbounds[] | select(.tag == "direct") | .settings.finalRules) as $final
-    | .routing.rules = (.routing.rules[:1] + [
-        {type: "field", inboundTag: [$fwd], domain: ["full:" + $target], outboundTag: "direct"},
-        {type: "field", inboundTag: [$fwd], outboundTag: "blocked"},
-        {type: "field", inboundTag: [$real], domain: ["geosite:cn"], outboundTag: "blocked"},
-        {type: "field", inboundTag: [$real], ip: ["geoip:cn"], outboundTag: "blocked"}]
-      + (if $ipv6 == "on" then [{type: "field", inboundTag: [$real],
-          domain: ["geosite:openai", "geosite:anthropic"], outboundTag: $ai}] else [] end)
-      + .routing.rules[1:])
-    | if $ipv6 == "on" then .outbounds += [{tag: $ai, protocol: "freedom", settings: {finalRules: $final},
-        streamSettings: {sockopt: {domainStrategy: "ForceIPv6v4"}}}] else . end' \
+  local ipv6="${VPS_IN[ipv6_ai_egress]}" rc=0 diff
+  jq --arg real "$VPS_REALITY_TAG" --arg ipv6 "$ipv6" --arg ai "$VPS_AI_TAG" '.xraySetting
+    | [{action: "block", ip: ["geoip:private"]}, {action: "block", ip: ["geoip:cn"]}, {action: "allow"}] as $final
+    | .outbounds |= map(if .tag == "direct" then .settings.finalRules = $final else . end)
+    | if $ipv6 == "on" then
+        .routing.rules = (.routing.rules[:1] + [{type: "field", inboundTag: [$real],
+          domain: ["geosite:openai", "geosite:anthropic"], outboundTag: $ai}] + .routing.rules[1:])
+        | .outbounds += [{tag: $ai, protocol: "freedom", settings: {finalRules: $final},
+          streamSettings: {sockopt: {domainStrategy: "ForceIPv6v4"}}}]
+      else . end' \
     -- "$VPS_TMP/template-read.json" >"$VPS_TMP/template-write.json"
 
   if [ "$ipv6" = on ]; then
@@ -749,9 +734,9 @@ deploy_write_template() {
     write_stop 'Xray 模板读回与写入不一致'
   fi
   if [ "$ipv6" = on ]; then
-    report PASS write.template "路由已写入并读回一致：api 规则之后是方案设计第 7.4 节的四条规则和 FR-13 的规则"
+    report PASS write.template '模板已写入并读回一致：direct 和 ai-ipv6 的 finalRules 屏蔽私有地址和 geoip:cn，api 规则之后是 FR-13 的规则'
   else
-    report PASS write.template '路由已写入并读回一致：api 规则之后是方案设计第 7.4 节的四条规则'
+    report PASS write.template '模板已写入并读回一致：direct 的 finalRules 屏蔽私有地址和 geoip:cn，没有加路由规则'
   fi
   VPS_DONE+=('Xray 模板')
 }

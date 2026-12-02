@@ -20,7 +20,7 @@ readonly INSTALL_ITEMS=(xui.install xui.version xui.files xui.unit xui.env xui.s
   panel.listen)
 readonly PREWRITE_ITEMS=(fresh.version fresh.inbounds fresh.clients fresh.settings target.checked install.result
   api.token)
-readonly WRITE_ITEMS=(keys.x25519 keys.short-id write.settings write.forwarder write.reality write.template
+readonly WRITE_ITEMS=(keys.x25519 keys.short-id write.settings write.reality write.template
   write.clients)
 readonly FINISH_ITEMS=(finish.restart finish.sub finish.handoff finish.token finish.record finish.cleanup)
 readonly XRAY_CONFIG=/usr/local/x-ui/bin/config.json
@@ -304,16 +304,20 @@ con = sqlite3.connect(uri, uri=True, timeout=5)
 con.row_factory = sqlite3.Row
 ins = [dict(r) for r in con.execute('SELECT * FROM inbounds ORDER BY id')]
 real = [i for i in ins if i['protocol'] == 'vless']
-fwd = [i for i in ins if i['protocol'] == 'tunnel']
-check(len(ins) == 2 and len(real) == 1 and len(fwd) == 1, f'inbounds: one vless and one tunnel ({len(ins)} in all)')
-if real and fwd:
-    r, f = real[0], fwd[0]
-    rs, rset = obj(r['stream_settings']), obj(r['settings'])
+check(len(ins) == 1 and len(real) == 1, f'inbounds: only the vless one ({len(ins)} in all)')
+# What deploy writes as the finalRules of direct, and of ai-ipv6 (requirements D48).
+final = [{'action': 'block', 'ip': ['geoip:private']}, {'action': 'block', 'ip': ['geoip:cn']}, {'action': 'allow'}]
+if real:
+    r = real[0]
+    rs, rset, rsn = obj(r['stream_settings']), obj(r['settings']), obj(r['sniffing'])
     rr = rs.get('realitySettings') or {}
     check(r['port'] == 443 and r['listen'] == '' and r['enable'] == 1 and r['node_id'] is None,
           'REALITY: 443 on all addresses, enabled, local')
     check(rs.get('network') == 'tcp' and rs.get('security') == 'reality', 'REALITY: tcp with reality')
-    check(rr.get('target') == '127.0.0.1:20443' and 'dest' not in rr, 'REALITY: target 127.0.0.1:20443')
+    check(rr.get('target') == target + ':443' and 'dest' not in rr, 'REALITY: target ' + target + ':443')
+    check(rsn == {'enabled': True, 'destOverride': ['http', 'tls', 'quic'], 'metadataOnly': False,
+                  'routeOnly': False, 'ipsExcluded': [], 'domainsExcluded': []},
+          'REALITY: sniffing http, tls, quic; routeOnly and metadataOnly off; nothing excluded')
     check(rr.get('serverNames') == [target], 'REALITY: serverNames is the target only')
     sids = rr.get('shortIds')
     ok_sid = (isinstance(sids, list) and len(sids) == 1 and isinstance(sids[0], str)
@@ -328,45 +332,32 @@ if real and fwd:
     check(rset.get('decryption') == 'none' and r['disable_flow'] == 0, 'REALITY: decryption none, flow allowed')
     check(r['share_addr_strategy'] == 'custom' and r['share_addr'] == node_ip and r['exclude_from_sub'] == 0,
           'REALITY: shared as the node IPv4, in the subscription')
-    fs, sn = obj(f['settings']), obj(f['sniffing'])
-    check(f['port'] == 20443 and f['listen'] == '127.0.0.1' and f['enable'] == 1 and f['node_id'] is None,
-          'forwarder: 127.0.0.1:20443, enabled, local')
-    check(fs.get('rewriteAddress') == '127.0.0.1' and fs.get('rewritePort') == 443
-          and fs.get('allowedNetwork') == 'tcp' and not fs.get('followRedirect')
-          and not ({'address', 'port', 'network'} & set(fs)), 'forwarder: to 127.0.0.1:443 over tcp')
-    check(sn.get('enabled') is True and sn.get('destOverride') == ['tls'] and not sn.get('routeOnly')
-          and not sn.get('metadataOnly'), 'forwarder: sniffing tls only')
 
     rows = con.execute("SELECT value FROM settings WHERE key = 'xrayTemplateConfig'").fetchall()
     check(len(rows) == 1, 'template: one xrayTemplateConfig')
     t = obj(rows[0][0]) if rows else {}
-    want = [{'type': 'field', 'inboundTag': [f['tag']], 'domain': ['full:' + target], 'outboundTag': 'direct'},
-            {'type': 'field', 'inboundTag': [f['tag']], 'outboundTag': 'blocked'},
-            {'type': 'field', 'inboundTag': [r['tag']], 'domain': ['geosite:cn'], 'outboundTag': 'blocked'},
-            {'type': 'field', 'inboundTag': [r['tag']], 'ip': ['geoip:cn'], 'outboundTag': 'blocked'}]
     rules = (t.get('routing') or {}).get('rules') or []
     # The rules of the default template of 3X-UI v3.11.0 (detailed design 17). Every
     # template save keeps the api rule first (EnsureStatsRouting).
     default = [{'inboundTag': ['api'], 'outboundTag': 'api', 'type': 'field'},
                {'ip': ['geoip:private'], 'outboundTag': 'blocked', 'type': 'field'},
                {'outboundTag': 'blocked', 'protocol': ['bittorrent'], 'type': 'field'}]
-    check(rules[:1] == default[:1] and rules[1:5] == want,
-          'template: the api rule, then rules 1 to 4 of solution design 7.4 with the real tags')
+    obs = t.get('outbounds') or []
+    check([(o.get('settings') or {}).get('finalRules') for o in obs if o.get('tag') == 'direct'] == [final],
+          'template: the finalRules of direct block private addresses and geoip:cn, then allow')
     if ipv6 == 'off':
-        check(rules[5:] == default[1:], 'template: the other default rules follow')
-        check(all(o.get('tag') != 'ai-ipv6' for o in t.get('outbounds') or []), 'template: no ai-ipv6 outbound')
+        check(rules == default, 'template: the default rules only, the api rule first')
+        check(all(o.get('tag') != 'ai-ipv6' for o in obs), 'template: no ai-ipv6 outbound')
     else:
-        # FR-13 (detailed design 4.4): the sixth rule; the outbound appended,
-        # with the finalRules of direct; no dns.
+        # FR-13 (detailed design 4.4, 9.11): the second rule; the outbound
+        # appended, with the finalRules of direct; no dns.
         ai_rule = {'type': 'field', 'inboundTag': [r['tag']], 'domain': ['geosite:openai', 'geosite:anthropic'],
                    'outboundTag': 'ai-ipv6'}
-        check(rules[5:6] == [ai_rule] and rules[6:] == default[1:],
-              'template: the FR-13 rule sixth, then the other default rules')
-        obs = t.get('outbounds') or []
-        final = [(o.get('settings') or {}).get('finalRules') for o in obs if o.get('tag') == 'direct'][:1]
-        ai = {'tag': 'ai-ipv6', 'protocol': 'freedom', 'settings': {'finalRules': final[0] if final else None},
+        check(rules == default[:1] + [ai_rule] + default[1:],
+              'template: the api rule, the FR-13 rule second, then the other default rules')
+        ai = {'tag': 'ai-ipv6', 'protocol': 'freedom', 'settings': {'finalRules': final},
               'streamSettings': {'sockopt': {'domainStrategy': 'ForceIPv6v4'}}}
-        check(bool(final and final[0]) and obs[-1:] == [ai] and [o.get('tag') for o in obs].count('ai-ipv6') == 1,
+        check(obs[-1:] == [ai] and [o.get('tag') for o in obs].count('ai-ipv6') == 1,
               'template: one ai-ipv6 outbound, last, with the finalRules of direct')
         check('dns' not in t, 'template: no dns')
     check((t.get('routing') or {}).get('domainStrategy', 'AsIs') == 'AsIs', 'template: domainStrategy AsIs')
@@ -433,7 +424,7 @@ con.close()
 with open(path) as fh:
     cfg = json.load(fh)
 by_tag = {i.get('tag'): i for i in cfg.get('inbounds') or []}
-real, fwd = by_tag.get(db['vless']['tag']), by_tag.get(db['tunnel']['tag'])
+real = by_tag.get(db['vless']['tag'])
 clients = ((real or {}).get('settings') or {}).get('clients') or []
 if mode == 'info':
     print(f'users in the generated configuration: {len(clients)}')
@@ -448,17 +439,21 @@ def check(ok, what):
 
 
 check(real is not None and real.get('port') == 443, 'generated: the REALITY inbound on 443')
-check(fwd is not None and fwd.get('port') == 20443 and fwd.get('listen') == '127.0.0.1',
-      'generated: the forwarder on 127.0.0.1:20443')
+check(set(by_tag) == {db['vless']['tag'], 'api'}, 'generated: only the REALITY inbound and the api inbound')
 check(sorted(c.get('email') for c in clients) == sorted(emails)
       and all(c.get('flow') == 'xtls-rprx-vision' for c in clients), 'generated: every user, with Vision')
 rr_db = (json.loads(db['vless']['stream_settings']).get('realitySettings') or {})
 rr = ((real or {}).get('streamSettings') or {}).get('realitySettings') or {}
 check(all(rr.get(k) == rr_db.get(k) for k in ('target', 'serverNames', 'shortIds', 'privateKey')),
       'generated: REALITY target, serverNames, shortIds and key as in the database')
-n = 6 if ipv6 == 'on' else 5
+check((real or {}).get('sniffing') == json.loads(db['vless']['sniffing']),
+      'generated: REALITY sniffing as in the database')
+n = 2 if ipv6 == 'on' else 1
 check(((cfg.get('routing') or {}).get('rules') or [])[:n] == tpl['routing']['rules'][:n],
-      'generated: the api rule and rules 1 to 4' + (' and the FR-13 rule' if n == 6 else '') + ' as in the template')
+      'generated: the api rule' + (' and the FR-13 rule' if n == 2 else '') + ' as in the template')
+check([o for o in cfg.get('outbounds') or [] if o.get('tag') == 'direct'][:1]
+      == [o for o in tpl.get('outbounds') or [] if o.get('tag') == 'direct'][:1],
+      'generated: the direct outbound, with its finalRules, as in the template')
 if ipv6 == 'on':
     ai = [o for o in cfg.get('outbounds') or [] if o.get('tag') == 'ai-ipv6']
     check(len(ai) == 1 and ai == [o for o in tpl.get('outbounds') or [] if o.get('tag') == 'ai-ipv6'],
@@ -797,7 +792,7 @@ vt18_case() {
   expect_rc "$name" 1
   expect_clean "$name"
   expect_err "$name" '[x] 第 6 步未完成'
-  expect_err "$name" '已写入：订阅设置、转发入站、REALITY 入站、Xray 模板、使用者 alice；其后的写入未执行'
+  expect_err "$name" '已写入：订阅设置、REALITY 入站、Xray 模板、使用者 alice；其后的写入未执行'
   expect_err "$name" "$2"
   expect_fails "$name" write.clients
   users="$(vt18_db_users)"
@@ -862,13 +857,13 @@ vt18_redeploy() {
 }
 
 phase_vt18_refused() {
-  vt18_case refused '创建使用者 bob被拒绝' $'alice\ninbound tunnel\ninbound vless'
+  vt18_case refused '创建使用者 bob被拒绝' $'alice\ninbound vless'
   vt18_redeploy
 }
 
 # A lost response: the user was written, and the deploy says the result is unknown.
 phase_vt18_lost() {
-  vt18_case lost '创建使用者 bob的结果未知，可能已经写入' $'alice\nbob\ninbound tunnel\ninbound vless'
+  vt18_case lost '创建使用者 bob的结果未知，可能已经写入' $'alice\nbob\ninbound vless'
 }
 
 # The drivers of VT-18 for the shortId: the generator replaced by one that
@@ -1101,7 +1096,7 @@ phase_vt70() {
 # injections named ai-* run on the disk deployed with FR-13 enabled, after
 # fr13-boot (9.11).
 phase_vt71() {
-  local name="$1" reality fwd
+  local name="$1" reality
   settle
   wait_xui_stable
   case "$name" in
@@ -1130,21 +1125,26 @@ phase_vt71() {
         security: "same"}' >"$PRIVATE/vt71-host.json"
       panel_api POST hosts/add "$PRIVATE/vt71-host.json"
       ;;
-    forwarder-dest) inbound_edit tunnel '.sniffing.destOverride = ["tls", "http"]' ;;
-    forwarder-target) inbound_edit tunnel '.settings.rewriteAddress = "target.example" | .sniffing.routeOnly = true' ;;
-    forwarder-listen)
-      inbound_edit tunnel '.listen = "0.0.0.0"'
-      wait_port 20443 exposed
+    reality-target) inbound_edit vless '.streamSettings.realitySettings.target = "other.example:443"' ;;
+    sniff-route-only) inbound_edit vless '.sniffing.routeOnly = true' ;;
+    # Rule 3 of before requirements D48, right after the api rule.
+    rules-cn)
+      reality="$(xray_tag 443)"
+      [ -n "$reality" ] || driver_fail 'no single inbound on 443'
+      template_edit '.routing.rules |= .[:1] + [{type: "field", inboundTag: ["'"$reality"'"],
+        domain: ["geosite:cn"], outboundTag: "blocked"}] + .[1:]'
       ;;
-    rules-order) template_edit '.routing.rules |= .[:1] + [.[2], .[1]] + .[3:]' ;;
-    rules-cn) template_edit '.routing.rules |= del(.[3])' ;;
+    final-cn)
+      template_edit '.outbounds |= map(if .tag == "direct"
+        then .settings.finalRules |= map(select(. != {action: "block", ip: ["geoip:cn"]})) else . end)'
+      ;;
     # VT-33 ③: the outbound and the rule of FR-13 as deploy writes them with
     # FR-13 enabled, on this host deployed with it off.
     ai-ipv6-off)
       reality="$(xray_tag 443)"
       [ -n "$reality" ] || driver_fail 'no single inbound on 443'
-      template_edit '.routing.rules |= .[:5] + [{type: "field", inboundTag: ["'"$reality"'"],
-          domain: ["geosite:openai", "geosite:anthropic"], outboundTag: "ai-ipv6"}] + .[5:]
+      template_edit '.routing.rules |= .[:1] + [{type: "field", inboundTag: ["'"$reality"'"],
+          domain: ["geosite:openai", "geosite:anthropic"], outboundTag: "ai-ipv6"}] + .[1:]
         | .outbounds += [{tag: "ai-ipv6", protocol: "freedom",
           settings: {finalRules: [.outbounds[] | select(.tag == "direct")][0].settings.finalRules},
           streamSettings: {sockopt: {domainStrategy: "ForceIPv6v4"}}}]'
@@ -1169,9 +1169,7 @@ phase_vt71() {
         then .settings.finalRules = [{action: "allow", ip: ["'"$BLOCKED6"'"]}] + .settings.finalRules else . end)'
       ;;
     ai-inbound-tag)
-      fwd="$(xray_tag 20443)"
-      [ -n "$fwd" ] || driver_fail 'no single inbound on 20443'
-      template_edit '.routing.rules |= map(if .outboundTag == "ai-ipv6" then .inboundTag = ["'"$fwd"'"] else . end)'
+      template_edit '.routing.rules |= map(if .outboundTag == "ai-ipv6" then .inboundTag = ["api"] else . end)'
       ;;
     ai-category)
       template_edit '.routing.rules |= map(if .outboundTag == "ai-ipv6" then .domain = ["geosite:openai"] else . end)'
@@ -1215,7 +1213,6 @@ phase_vt71() {
   # Xray applies inbound and template changes after the response: wait for
   # the listeners that the injection does not move.
   [ "$name" = reality-disabled ] || wait_port 443 exposed
-  [ "$name" = forwarder-listen ] || wait_port 20443 loopback
   wait_xui_stable
   collect_markers
   m2_check check
@@ -1223,18 +1220,31 @@ phase_vt71() {
 }
 
 # ---------------------------------------------------------------------------
-# REALITY and the forwarding boundary: VT-20 to VT-29 (detailed design 9.7,
-# 17; verification plan 3.3, 3.6, 4.4). The probes come from the client
-# namespace to the node address on 443.
+# REALITY and its unauthenticated connections, and the blocks of traffic back
+# to China: VT-20 to VT-31 (detailed design 9.7, 9.8, 17; verification plan
+# 3.3, 3.6, 3.7, 4.4). The probes come from the client namespace to the node
+# address on 443.
 
 readonly MIHOMO_GZ="$FIXTURES/mihomo-linux-amd64-compatible-v1.19.33.gz"
 readonly MIHOMO=/opt/vps-mihomo/mihomo
 readonly XRAY_ACCESS=/var/log/x-ui/access.log
+# The Xray error log at Info, a test deviation like the access log (detailed
+# design 9.7; verification plan VR-3): the outbound side logs its failures
+# and the blocks of finalRules at that level, the dispatcher the domains it
+# sniffs. 3X-UI keeps only the file name and puts it in its log folder, the
+# folder of the access log.
+readonly XRAY_ERROR=/var/log/x-ui/error.log
 readonly NODE_IP=192.0.2.1
 readonly SUB_PORT=2096
 # The test exception of verification plan 3.6: the direct outbound lets the
 # stand-in through, ahead of the template's geoip:private block.
 readonly STANDIN_RULE='{"action":"allow","ip":["198.51.100.2"]}'
+# Detailed design 9.7 step 5: two more addresses on the stand-in's veth, with
+# no service, so that a connection attempt leaves a SYN in the capture and
+# gets a reset.
+readonly AWAY4=198.51.100.3
+readonly PRIVATE4=198.51.100.4
+readonly STANDIN_NET=198.51.100.0/24
 
 # full_deploy NAME INPUT: deploy steps 1 to 7; without step 8 (M3) the run
 # ends with exit 1 after step 7.
@@ -1361,18 +1371,28 @@ client_curl() {
   printf 'curl exit %s, HTTP %s\n' "$CURL_RC" "${CURL_HTTP:=000}" >"$phase_dir/$name.result"
 }
 
-# edge_begin NAME / edge_end: the three places of verification plan 4.4 around
-# one case: the new lines of the Xray access log and of the stand-in's
-# connection log, and the SYNs to the stand-in on the guest's veth towards it.
+# edge_begin NAME / edge_end: the observation of detailed design 9.7 around
+# one case (verification plan 4.4): the new lines of the Xray access log, of
+# its error log and of the stand-in's connection log, and the SYNs that the
+# guest sends into the stand-in's network on its veth, by destination. While
+# the egress isolation is on (from sni-prep in m2-sni, from VT-32 in
+# m2-fr13), each case starts it again, which zeroes its counters, and
+# edge_end keeps its "DNS OTHER" (isolation_counts) for edge_isolated.
 EDGE_NAME=''
 EDGE_PID=''
 EDGE_ACCESS=0
+EDGE_ERROR=-1
 EDGE_STANDIN=0
+EDGE_ISOLATION=0
 edge_begin() {
   EDGE_NAME="$1"
-  EDGE_ACCESS="$(stat -c %s "$XRAY_ACCESS")"
-  EDGE_STANDIN="$(stat -c %s "$EVIDENCE/standin/connections.jsonl")"
-  tcpdump -Z root -i vps-standin0 -nn -U -w "$PRIVATE/edge-$1.pcap" "tcp and host $STANDIN" \
+  EDGE_ISOLATION=0
+  if iptables -w -n -L "$ISOLATION_CHAIN" >/dev/null 2>&1; then
+    isolation_on
+    EDGE_ISOLATION=1
+  fi
+  edge_marks
+  tcpdump -Z root -i vps-standin0 -nn -U -w "$PRIVATE/edge-$1.pcap" "tcp and net $STANDIN_NET" \
     2>"$PRIVATE/edge-$1.err" &
   EDGE_PID=$!
   for _ in $(seq 50); do
@@ -1383,71 +1403,116 @@ edge_begin() {
 }
 
 edge_end() {
-  local n="$EDGE_NAME"
+  local n="$EDGE_NAME" counts=''
   # The access log is written as each connection is routed; the stand-in logs
   # a connection when it ends.
   sleep 3
   kill -INT "$EDGE_PID"
   wait "$EDGE_PID" || true
+  edge_logs "$n"
+  tcpdump -nn -tt -r "$PRIVATE/edge-$n.pcap" \
+    "tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn and dst net $STANDIN_NET" >"$phase_dir/$n-syn.txt" 2>/dev/null
+  awk '{ sub(/:$/, "", $5); print $5 }' "$phase_dir/$n-syn.txt" | sort | uniq -c >"$phase_dir/$n-syn-dest.txt"
+  rm -f "$PRIVATE/edge-$n.counts"
+  if [ "$EDGE_ISOLATION" = 1 ]; then
+    counts="$(isolation_counts "$n")"
+    printf '%s\n' "$counts" >"$PRIVATE/edge-$n.counts"
+  fi
+  printf 'access log %s lines, error log %s outbound lines, stand-in %s connections, SYN into %s: %s%s\n' \
+    "$(grep -c . "$phase_dir/$n-access.txt")" "$(grep -c . "$phase_dir/$n-error.txt")" \
+    "$(grep -c . "$phase_dir/$n-standin.jsonl")" "$STANDIN_NET" \
+    "$(awk '{ printf "%s%s to %s", NR > 1 ? ", " : "", $1, $2 } END { if (!NR) printf "none" }' \
+      "$phase_dir/$n-syn-dest.txt")" \
+    "${counts:+; the egress isolation rejected DNS ${counts% *}, other ${counts#* }}" >"$phase_dir/$n-edge.txt"
+}
+
+# edge_marks: where the three logs end now. edge_logs NAME: their lines since
+# then, to NAME-access.txt and NAME-standin.jsonl; of the error log, the lines
+# that the judgments read: the outbound side (app/proxyman/outbound,
+# proxy/freedom, transport/internet) to NAME-error.txt and the sniffed
+# domains to NAME-sniffed.txt. The other lines stay out of the evidence; the
+# VLESS inbound's can name a UUID.
+edge_marks() {
+  EDGE_ACCESS="$(stat -c %s "$XRAY_ACCESS")"
+  EDGE_ERROR=-1
+  [ ! -f "$XRAY_ERROR" ] || EDGE_ERROR="$(stat -c %s "$XRAY_ERROR")"
+  EDGE_STANDIN="$(stat -c %s "$EVIDENCE/standin/connections.jsonl")"
+}
+
+edge_logs() {
+  local n="$1"
   [ "$(stat -c %s "$XRAY_ACCESS")" -ge "$EDGE_ACCESS" ] || driver_fail "$n: the access log shrank during the case"
   tail -c "+$((EDGE_ACCESS + 1))" "$XRAY_ACCESS" >"$phase_dir/$n-access.txt"
   tail -c "+$((EDGE_STANDIN + 1))" "$EVIDENCE/standin/connections.jsonl" | grep -v '"event"' \
     >"$phase_dir/$n-standin.jsonl" || true
-  tcpdump -nn -tt -r "$PRIVATE/edge-$n.pcap" \
-    "tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn and dst host $STANDIN" >"$phase_dir/$n-syn.txt" 2>/dev/null
-  printf 'access log %s lines, stand-in %s connections, %s SYN to the stand-in\n' \
-    "$(grep -c . "$phase_dir/$n-access.txt")" "$(grep -c . "$phase_dir/$n-standin.jsonl")" \
-    "$(grep -c . "$phase_dir/$n-syn.txt")" >"$phase_dir/$n-edge.txt"
+  : >"$phase_dir/$n-error.txt"
+  : >"$phase_dir/$n-sniffed.txt"
+  [ "$EDGE_ERROR" -ge 0 ] || return 0
+  [ "$(stat -c %s "$XRAY_ERROR")" -ge "$EDGE_ERROR" ] || driver_fail "$n: the error log shrank during the case"
+  tail -c "+$((EDGE_ERROR + 1))" "$XRAY_ERROR" >"$PRIVATE/edge-$n-error.log"
+  grep -E '\] (app/proxyman/outbound|proxy/freedom|transport/internet): ' "$PRIVATE/edge-$n-error.log" \
+    >"$phase_dir/$n-error.txt" || true
+  grep -F '] app/dispatcher: sniffed domain: ' "$PRIVATE/edge-$n-error.log" >"$phase_dir/$n-sniffed.txt" || true
 }
 
-# A forwarder line in the access log names the rewritten destination
-# 127.0.0.1:443, which the tunnel inbound sets before sniffing; the dispatcher
-# adds only the route. So the route tag is the forwarder's decision on the
-# SNI, and the SNI itself is evidenced by the stand-in's log.
-#
-# edge_blocked NAME: the connection did not cross the boundary. The forwarder
-# routed it to blocked, the stand-in has no connection, and no SYN went to
-# the stand-in. A client that got nothing is not enough (FR-02).
-edge_blocked() {
-  local fwd
-  fwd="$(xray_tag 20443)"
-  grep -qF "[$fwd -> blocked]" "$phase_dir/$1-access.txt" ||
-    fail "$1: the access log has no forwarder connection routed to blocked"
-  ! grep -qF "[$fwd -> direct]" "$phase_dir/$1-access.txt" || fail "$1: the forwarder routed a connection to direct"
-  [ ! -s "$phase_dir/$1-standin.jsonl" ] || fail "$1: the stand-in got a connection"
-  [ ! -s "$phase_dir/$1-syn.txt" ] || fail "$1: a SYN went to the stand-in"
+# edge_isolated LABEL CASE DOMAIN...: the egress isolation passed during the
+# case, as in isolation_judge (detailed design 9.9).
+edge_isolated() {
+  [ -f "$PRIVATE/edge-$2.counts" ] || driver_fail "$1: the egress isolation was off"
+  isolation_passed "$1" "$2" "$(cat "$PRIVATE/edge-$2.counts")" "${@:3}"
 }
 
-# sni_prep RULE: the test-environment deviations, through the panel with
-# the handoff credentials (verification plan 3.4): the stand-in exception RULE
-# first in the finalRules of direct and, with FR-13, of ai-ipv6, so that the
-# two stay equal (3.6); and the Xray access log (4.4). Saving the template
-# restarts Xray.
+# only_target LABEL CASE COUNT DOMAIN...: "only forwarded to target" of
+# detailed design 9.7. The stand-in has COUNT new connections; there are
+# SYNs into the stand-in's network, all to its 443; the egress isolation
+# passed, with no lookup of a DOMAIN; the access log has no line but those
+# of the api inbound, which 3X-UI's polling of the core writes every few
+# seconds. REALITY dials its target itself, outside Xray's routing and
+# outbounds, and the unauthenticated connection never reaches VLESS.
+only_target() {
+  local label="$1" case="$2" n
+  n="$(grep -c . "$phase_dir/$case-standin.jsonl" || true)"
+  [ "$n" = "$3" ] || fail "$label: the stand-in has $n new connections, not $3"
+  { [ -s "$phase_dir/$case-syn.txt" ] && ! awk -v d="$STANDIN.443" '$2 != d { bad = 1 } END { exit !bad }' \
+    "$phase_dir/$case-syn-dest.txt"; } || fail "$label: the SYNs did not all go to the stand-in's 443 ($(cat "$phase_dir/$case-edge.txt"))"
+  ! grep -vqF '[api -> api]' "$phase_dir/$case-access.txt" || fail "$label: the access log has a line for the probe"
+  edge_isolated "$label" "$case" "${@:4}"
+}
+
+# sni_prep RULE: the test-environment deviations of detailed design 9.7 step
+# 3, through the panel with the handoff credentials (verification plan 3.4):
+# the stand-in exception RULE first in the finalRules of direct and, with
+# FR-13, of ai-ipv6, so that the two stay equal (3.6); the Xray access log
+# (4.4); the error log at Info (VR-3). Saving the template restarts Xray.
+# Then Mihomo (VO-3).
 sni_prep() {
-  local fwd reality rule="$1"
+  local reality rule="$1"
   grep -qE '^443/tcp +ALLOW' <(ufw status) || fail 'UFW does not allow 443/tcp'
   panel_login
-  template_edit '.log.access = "'"$XRAY_ACCESS"'"
+  template_edit '.log.access = "'"$XRAY_ACCESS"'" | .log.error = "'"$XRAY_ERROR"'" | .log.loglevel = "info"
     | .outbounds |= map(if .tag == "direct" or .tag == "ai-ipv6"
       then .settings.finalRules = ['"$rule"'] + .settings.finalRules else . end)'
   wait_port 443 exposed
-  wait_port 20443 loopback
   wait_xui_stable
   for _ in $(seq 60); do
-    [ ! -e "$XRAY_ACCESS" ] || break
+    if [ -e "$XRAY_ACCESS" ] && [ -e "$XRAY_ERROR" ]; then
+      break
+    fi
     sleep 1
   done
-  jq -e --arg a "$XRAY_ACCESS" --argjson r "$rule" '.log.access == $a
+  jq -e --arg a "$XRAY_ACCESS" --arg e "$XRAY_ERROR" --argjson r "$rule" '.log.access == $a
+    and .log.error == $e and .log.loglevel == "info"
     and ([.outbounds[] | select(.tag == "direct") | .settings.finalRules[0]] == [$r])
     and all(.outbounds[] | select(.tag == "ai-ipv6"); .settings.finalRules[0] == $r)' "$XRAY_CONFIG" >/dev/null ||
-    fail 'the generated Xray config does not have the access log and the stand-in exception'
+    fail 'the generated Xray config does not have the access log, the error log at Info and the stand-in exception'
   [ -f "$XRAY_ACCESS" ] || fail "Xray did not create $XRAY_ACCESS"
+  [ -f "$XRAY_ERROR" ] || fail "Xray did not create $XRAY_ERROR"
   reality="$(xray_tag 443)"
-  fwd="$(xray_tag 20443)"
-  [ -n "$reality" ] && [ -n "$fwd" ] || fail 'no single inbound on 443 and on 20443'
-  printf '%s\n' "REALITY inbound tag: $reality" "forwarder tag: $fwd" \
+  [ -n "$reality" ] || fail 'no single inbound on 443'
+  printf '%s\n' "REALITY inbound tag: $reality" \
     "deviation: the finalRules of direct, and of ai-ipv6 if present, begin with $rule (verification plan 3.6)" \
     "deviation: the Xray access log is on at $XRAY_ACCESS (verification plan 4.4)" \
+    "deviation: the Xray error log is on at $XRAY_ERROR with loglevel info (verification plan VR-3)" \
     'deviation: UFW allows 443/tcp, added with vps-hardening ports (verification plan 3.3)' \
     'deviation: Mihomo runs in global mode with only the proxy of the subscription (verification plan 3.6)' \
     >"$phase_dir/deviations.txt"
@@ -1462,7 +1527,34 @@ sni_prep() {
   expect_rc client-443 0
 }
 
-phase_sni_prep() { sni_prep "$STANDIN_RULE"; }
+# sni-prep (detailed design 9.7 steps 3 to 5): the deviations and Mihomo; the
+# test names; the egress isolation of 9.9, on to the end of the job.
+phase_sni_prep() {
+  sni_prep "$STANDIN_RULE"
+  sni_names
+  stop_time_sync
+  isolation_on
+  printf '%s\n' 'deviation: new connections of the guest through the user-network uplink are rejected and counted during the cases (verification plan 3.6)' \
+    >>"$phase_dir/deviations.txt"
+}
+
+# sni_names: the two addresses of detailed design 9.7 step 5 on the
+# stand-in's veth, and the test names of 9.7 and 9.8 in the guest's hosts
+# file, IPv4 only: away.example on the first address, private.example on
+# the second, cn-ip.example on the geoip:cn address and the geosite:cn domain
+# on the stand-in. VT-30 and VT-31 pick the two vectors again, from the same
+# files.
+sni_names() {
+  local cn_domain cn_ipv4
+  cn_domain="$(geo_pick site cn)"
+  cn_ipv4="$(geo_pick ip cn)"
+  ip -n vpsns-standin addr replace "$AWAY4/24" dev eth0
+  ip -n vpsns-standin addr replace "$PRIVATE4/24" dev eth0
+  fr13_hosts away.example "$AWAY4"
+  fr13_hosts private.example "$PRIVATE4"
+  fr13_hosts cn-ip.example "$cn_ipv4"
+  fr13_hosts "$cn_domain" 4
+}
 
 # VT-20: alice's Mihomo subscription carries Vision, the chrome fingerprint and
 # ML-KEM; with it as is, Mihomo reaches probe.example over the node, in HTTP
@@ -1555,48 +1647,66 @@ sys.exit(0 if all(results.values()) else 1)
 PY
 }
 
-# VT-23: other.example as SNI does not reach the stand-in.
+# VT-23: other.example and away.example as SNI, each only forwarded to
+# target, which records that SNI; no SYN to away.example's address, where a
+# node that dials by SNI would go. What the client gets (for other.example
+# the stand-in's certificate and content, a cost that FR-02 accepts) is only
+# recorded.
 phase_vt23() {
-  edge_begin vt23
-  client_curl vt23 --resolve "other.example:443:$NODE_IP" https://other.example/
-  edge_end
-  ! grep -q 'stand-in' "$phase_dir/vt23.body" 2>/dev/null || fail 'VT-23: the client got stand-in content'
-  edge_blocked vt23
+  local name case
+  for name in other.example away.example; do
+    case="vt23-${name%%.*}"
+    edge_begin "$case"
+    client_curl "$case" --resolve "$name:443:$NODE_IP" "https://$name/"
+    edge_end
+    printf '%s: %s, body %s\n' "$name" "$(cat "$phase_dir/$case.result")" \
+      "$(head -c 64 "$phase_dir/$case.body" 2>/dev/null | tr -c '[:print:]' ' ')" >>"$phase_dir/vt23.txt"
+    only_target "VT-23 $name" "$case" 1 "$name" target.example
+    jq -se --arg s "$name" '.[0].sni == $s' "$phase_dir/$case-standin.jsonl" >/dev/null ||
+      fail "VT-23 $name: the stand-in did not record the SNI $name"
+    ! grep -qF " > $AWAY4." "$phase_dir/$case-syn.txt" || fail "VT-23 $name: a SYN went to $AWAY4"
+  done
 }
 
-# VT-24: a ClientHello without SNI.
+# VT-24: a ClientHello without SNI, only forwarded to target, which records
+# no SNI. The certificate the client gets is only recorded.
 phase_vt24() {
   edge_begin vt24
   ip netns exec vpsns-client timeout 15 openssl s_client -connect "$NODE_IP:443" -noservername \
     </dev/null >"$phase_dir/vt24.out" 2>&1 || true
   edge_end
-  ! grep -q 'vps-proxy-setup test CA' "$phase_dir/vt24.out" || fail 'VT-24: the client got the stand-in certificate'
-  edge_blocked vt24
+  openssl x509 -noout -subject -issuer <"$phase_dir/vt24.out" >"$phase_dir/vt24-cert.txt" 2>&1 || true
+  only_target VT-24 vt24 1 target.example
+  jq -se '.[0].sni == null' "$phase_dir/vt24-standin.jsonl" >/dev/null || fail 'VT-24: the stand-in recorded an SNI'
 }
 
-# VT-25: input that is not TLS: plain HTTP with Host target.example, which
-# shows that destOverride has only tls; and random bytes.
+# VT-25: input that is not TLS, plain HTTP with Host target.example and 600
+# random bytes: each only forwarded to target, where the connection is not
+# TLS. What the client gets back is only recorded.
 phase_vt25() {
   edge_begin vt25-http
   ip netns exec vpsns-client timeout 10 bash -c "exec 3<>/dev/tcp/$NODE_IP/443 &&
     printf 'GET / HTTP/1.1\r\nHost: target.example\r\nConnection: close\r\n\r\n' >&3 && cat <&3" \
     >"$phase_dir/vt25-http.out" 2>&1 || true
   edge_end
-  ! grep -q 'stand-in' "$phase_dir/vt25-http.out" || fail 'VT-25: plain HTTP got stand-in content'
-  edge_blocked vt25-http
+  only_target 'VT-25 plain HTTP' vt25-http 1 target.example
+  jq -se '.[0] | has("tls") | not' "$phase_dir/vt25-http-standin.jsonl" >/dev/null ||
+    fail 'VT-25 plain HTTP: the stand-in recorded a TLS connection'
   edge_begin vt25-random
   ip netns exec vpsns-client timeout 10 bash -c "exec 3<>/dev/tcp/$NODE_IP/443 && head -c 600 /dev/urandom >&3 &&
-    cat <&3" >/dev/null 2>&1 || true
+    cat <&3" >"$PRIVATE/vt25-random.out" 2>&1 || true
   edge_end
-  edge_blocked vt25-random
+  od -An -tx1 -N 64 "$PRIVATE/vt25-random.out" >"$phase_dir/vt25-random.out"
+  only_target 'VT-25 random bytes' vt25-random 1 target.example
+  jq -se '.[0] | has("tls") | not' "$phase_dir/vt25-random-standin.jsonl" >/dev/null ||
+    fail 'VT-25 random bytes: the stand-in recorded a TLS connection'
 }
 
-# VT-26: target.example as SNI with an ordinary ClientHello is forwarded: the
-# client gets the stand-in's certificate and content, and the stand-in has
-# the connection.
+# VT-26: target.example as SNI with an ordinary ClientHello: the certificate
+# verifies against the test CA and the client gets the stand-in's content;
+# the stand-in served SNI target.example with 200; curl and openssl are each
+# only forwarded to target.
 phase_vt26() {
-  local fwd
-  fwd="$(xray_tag 20443)"
   edge_begin vt26
   client_curl vt26 --resolve "target.example:443:$NODE_IP" https://target.example/
   ip netns exec vpsns-client timeout 15 openssl s_client -connect "$NODE_IP:443" -servername target.example \
@@ -1606,30 +1716,26 @@ phase_vt26() {
     fail 'VT-26: the client did not get the stand-in content over a verified certificate'
   grep -q 'issuer=CN *= *vps-proxy-setup test CA' "$phase_dir/vt26-cert.txt" ||
     fail 'VT-26: the certificate is not the stand-in one'
-  grep -qF "[$fwd -> direct]" "$phase_dir/vt26-access.txt" ||
-    fail 'VT-26: the access log does not show the forwarder routing to direct'
-  ! grep -qF "[$fwd -> blocked]" "$phase_dir/vt26-access.txt" || fail 'VT-26: the forwarder routed a connection to blocked'
   jq -se 'any(.[]; .sni == "target.example" and any(.requests[]; .status == 200))' "$phase_dir/vt26-standin.jsonl" \
     >/dev/null || fail 'VT-26: the stand-in has no served connection for target.example'
-  [ -s "$phase_dir/vt26-syn.txt" ] || fail 'VT-26: no SYN to the stand-in'
+  only_target VT-26 vt26 2 target.example
 }
 
 # VT-27 SHAPE: twenty unauthenticated connections with SNI target.example
 # whose ClientHello tests/guest/hello.py reshapes: split into TLS records,
 # sent in four segments with pauses of up to 300 ms, or large with ML-KEM in
-# one send. Every large one must be forwarded to the stand-in. The other two
-# shapes are judged against the behaviour accepted in requirements D39
-# (solution design 4.4 and SR-3): the forwarder's TLS sniffing reads only the
-# first record, so every one is routed to blocked and none reaches the
-# stand-in. If they start getting through, Xray's sniffing has changed and D39
-# is due for review. Never retried (verification plan 6).
+# one send. REALITY forwards what it cannot authenticate as it came, so each
+# of them must get the stand-in's content and be only forwarded to target
+# (requirements D47; detailed design 9.7). Before D47 the forwarder's TLS
+# sniffing routed the first two shapes to blocked (D39). One not forwarded
+# fails the phase, with the shape and the count, for the owner to decide
+# (verification plan VT-27). Never retried (verification plan 6).
 phase_vt27() {
-  local shape="${1-}" fwd out n ok direct blocked served syn
+  local shape="${1-}" out n ok served
   case "$shape" in
     records | segments | large) ;;
     *) driver_fail "unknown VT-27 shape: $shape" ;;
   esac
-  fwd="$(xray_tag 20443)"
   out="$phase_dir/vt27-$shape"
   edge_begin "vt27-$shape"
   ip netns exec vpsns-client python3 "$BUNDLE/tests/guest/hello.py" --host "$NODE_IP" --shape "$shape" --count 20 \
@@ -1648,22 +1754,14 @@ phase_vt27() {
         and (.planned | length) == 1)' "$out.jsonl" >/dev/null ;;
   esac || driver_fail "VT-27 $shape: the ClientHello was not sent in that shape"
   ok="$(jq -s '[.[] | select(.ok)] | length' "$out.jsonl")"
-  direct="$(grep -cF "[$fwd -> direct]" "$out-access.txt")" || true
-  blocked="$(grep -cF "[$fwd -> blocked]" "$out-access.txt")" || true
   served="$(jq -s '[.[] | select(.sni == "target.example" and any(.requests[]; .status == 200))] | length' \
     "$out-standin.jsonl")"
-  syn="$(grep -c . "$out-syn.txt")" || true
-  printf '%s\n' "$shape: client got the body $ok of $n" "forwarder to direct $direct, to blocked $blocked" \
-    "stand-in served $served, SYN to the stand-in $syn" \
+  printf '%s\n' "$shape: client got the body $ok of $n" "stand-in served $served" "$(cat "$out-edge.txt")" \
     "pieces sent of $(jq -s '.[0].planned | length' "$out.jsonl"): $(jq -rs '[.[] | .sent | length] | group_by(.)
       | map("\(.[0]) in \(length)") | join(", ")' "$out.jsonl")" >"$out.txt"
-  if [ "$shape" = large ]; then
-    { [ "$ok" = 20 ] && [ "$direct" -ge 20 ] && [ "$blocked" = 0 ] && [ "$served" -ge 20 ] && [ "$syn" -ge 20 ]; } ||
-      fail "VT-27 $shape: not every connection was forwarded ($(paste -sd ';' "$out.txt"))"
-  else
-    { [ "$ok" = 0 ] && [ "$direct" = 0 ] && [ "$blocked" -ge 20 ] && [ "$served" = 0 ] && [ "$syn" = 0 ]; } ||
-      fail "VT-27 $shape: differs from the behaviour accepted in requirements D39 ($(paste -sd ';' "$out.txt"))"
-  fi
+  { [ "$ok" = 20 ] && [ "$served" = 20 ]; } ||
+    fail "VT-27 $shape: not every connection was forwarded ($(paste -sd ';' "$out.txt"))"
+  only_target "VT-27 $shape" "vt27-$shape" 20 target.example
 }
 
 # VT-28: cross-authority probes over the node, SNI target.example with
@@ -1671,10 +1769,11 @@ phase_vt27() {
 # turns the Host header into :authority, detailed design 10, DO-8). With the
 # stand-in routing by SNI, the client must not get other.example's content.
 # Against the stand-in routing by Host the probes are only recorded: they show
-# that the boundary does not look inside TLS (detailed design 17).
+# that the boundary does not look inside TLS (detailed design 17). Under
+# both, the stand-in got the two probes and they were only forwarded to
+# target, judged once the stand-in routes by SNI again.
 phase_vt28() {
-  local fwd mode proto
-  fwd="$(xray_tag 20443)"
+  local mode proto
   for mode in strict cross; do
     standin "$mode"
     edge_begin "vt28-$mode"
@@ -1683,12 +1782,11 @@ phase_vt28() {
         https://target.example/
     done
     edge_end
-    # The driver itself: both probes went over the forwarder to the stand-in
-    # with SNI target.example and authority other.example.
-    { grep -qF "[$fwd -> direct]" "$phase_dir/vt28-$mode-access.txt" &&
-      jq -se 'any(.[]; .sni == "target.example" and any(.requests[]; .proto == "http/1.1" and .host == "other.example"))
-        and any(.[]; .sni == "target.example" and any(.requests[]; .proto == "h2" and .authority == "other.example"))' \
-        "$phase_dir/vt28-$mode-standin.jsonl" >/dev/null; } ||
+    # The driver itself: both probes reached the stand-in with SNI
+    # target.example and authority other.example.
+    jq -se 'any(.[]; .sni == "target.example" and any(.requests[]; .proto == "http/1.1" and .host == "other.example"))
+      and any(.[]; .sni == "target.example" and any(.requests[]; .proto == "h2" and .authority == "other.example"))' \
+      "$phase_dir/vt28-$mode-standin.jsonl" >/dev/null ||
       { standin strict; driver_fail "VT-28 $mode: the probes did not reach the stand-in as intended"; }
     for proto in http1.1 http2; do
       printf '%s %s: %s, body %s\n' "$mode" "$proto" "$(cat "$phase_dir/vt28-$mode-$proto.result")" \
@@ -1696,6 +1794,9 @@ phase_vt28() {
     done >>"$phase_dir/vt28.txt"
   done
   standin strict
+  for mode in strict cross; do
+    only_target "VT-28 $mode" "vt28-$mode" 2 target.example other.example
+  done
   for proto in http1.1 http2; do
     ! grep -q 'stand-in other.example' "$phase_dir/vt28-strict-$proto.body" ||
       fail "VT-28: $proto with Host other.example got other.example's content from the stand-in routing by SNI"
@@ -1752,17 +1853,21 @@ phase_vt29() {
   done
 }
 
-# VT-30 and VT-31 (D22): the test vectors come from the geo data the release
-# bundles, chosen at run time (verification plan 3.7), so the repository names
-# none: the first domain of type Domain or Full in geosite:cn and the second
-# address of the first IPv4 block of geoip:cn (tests/guest/geodat.py). The
-# choice depends only on the files, so each phase makes it again.
+# VT-30 and VT-31 (detailed design 9.8): the test vectors come from the geo
+# data the release bundles, chosen at run time (verification plan 3.7), so the
+# repository names none: the first domain of type Domain or Full in
+# geosite:cn, and the second address of the first IPv4 block of at most /30
+# and of the first IPv6 block of at most /126 in geoip:cn
+# (tests/guest/geodat.py). The choice depends only on the files, so each
+# phase makes it again.
 readonly GEO_DIR="${XRAY_CONFIG%/*}"
 
-# geo_pick site|ip CODE: the vector of that list, on standard output.
+# geo_pick site|ip|ip6 CODE: the vector of that list, on standard output.
 geo_pick() {
   local file=geosite.dat
-  [ "$1" = ip ] && file=geoip.dat
+  case "$1" in
+    ip | ip6) file=geoip.dat ;;
+  esac
   python3 "$BUNDLE/tests/guest/geodat.py" "$1" "$GEO_DIR/$file" "$2" ||
     driver_fail "no test vector for $1 $2 in the bundled $file"
 }
@@ -1787,64 +1892,81 @@ route_is() {
     | length == 1 and .[0].matched == $m and .[0].outboundTag == $t' "$phase_dir/routes.jsonl" >/dev/null
 }
 
-# VT-30: from the REALITY inbound, the geosite:cn domain and the geoip:cn
-# literal go to blocked (rules 3 and 4); the control probe.example either
-# matches a rule to direct, or matches none and takes the first outbound of
-# the generated config, which must be direct. From the forwarder,
-# target.example goes to direct and other.example to blocked (rules 1 and 2).
+# VT-30: Mihomo as in VT-20 asks the node for five names over plain HTTP,
+# each its own case. 1 the geoip:cn address, 2 cn-ip.example (on it), 4
+# private.example (on the second address without a service): the finalRules
+# of direct block them, so the error log has the blocked target and the
+# client gets no answer; the pinned core does not end such a connection in
+# time (#7238), so curl gives up after 15 s. 3 the geosite:cn domain (on the
+# stand-in) gets the stand-in's answer to an unknown Host, 5 probe.example its
+# content. Every request goes from the REALITY inbound to direct with no rule
+# matched, and the egress isolation passes: a connection to the geoip:cn
+# address that got through would leave by the uplink.
 phase_vt30() {
-  local reality fwd cn_domain cn_ipv4
+  local reality cn_domain cn_ipv4 i name addr
   reality="$(xray_tag 443)"
-  fwd="$(xray_tag 20443)"
   cn_domain="$(geo_pick site cn)"
   cn_ipv4="$(geo_pick ip cn)"
-  (cd "$GEO_DIR" && sha256sum geosite.dat geoip.dat) >"$phase_dir/vt30-geodata.txt"
-  panel_login
-  rm -f "$phase_dir/routes.jsonl"
-  route_test cn-domain "$reality" domain "$cn_domain"
-  route_test cn-ipv4 "$reality" ip "$cn_ipv4"
-  route_test control "$reality" domain probe.example
-  route_test forwarder-target "$fwd" domain target.example
-  route_test forwarder-other "$fwd" domain other.example
-  jq -r '"\(.case) (\(.query)): matched \(.matched), outbound \(if .outboundTag == "" then "none" else .outboundTag end)"' \
-    "$phase_dir/routes.jsonl" >"$phase_dir/vt30.txt"
-  printf 'first outbound of the generated config: %s\n' "$(jq -r '.outbounds[0].tag' "$XRAY_CONFIG")" \
-    >>"$phase_dir/vt30.txt"
-  route_is cn-domain true blocked || fail "VT-30: $cn_domain from the REALITY inbound is not routed to blocked"
-  route_is cn-ipv4 true blocked || fail "VT-30: $cn_ipv4 from the REALITY inbound is not routed to blocked"
-  { route_is control true direct ||
-    { route_is control false '' && jq -e '.outbounds[0].tag == "direct"' "$XRAY_CONFIG" >/dev/null; }; } ||
-    fail 'VT-30: probe.example from the REALITY inbound would not go to direct'
-  route_is forwarder-target true direct || fail 'VT-30: target.example from the forwarder is not routed to direct'
-  route_is forwarder-other true blocked || fail 'VT-30: other.example from the forwarder is not routed to blocked'
+  { (cd "$GEO_DIR" && sha256sum geosite.dat geoip.dat); printf '%s\n' "geosite:cn $cn_domain" "geoip:cn $cn_ipv4"; } \
+    >"$phase_dir/vt30-vectors.txt"
+  mihomo_up main 7890
+  i=0
+  for name in "$cn_ipv4" cn-ip.example "$cn_domain" private.example probe.example; do
+    i=$((i + 1))
+    edge_begin "vt30-$i"
+    client_curl "vt30-$i" --max-time 15 -x http://127.0.0.1:7890 "http://$name/"
+    edge_end
+    printf '%s %s: %s\n' "$i" "$name" "$(cat "$phase_dir/vt30-$i.result")" >>"$phase_dir/vt30.txt"
+    grep -qF "accepted tcp:$name:80 [$reality >> direct]" "$phase_dir/vt30-$i-access.txt" ||
+      fail "VT-30 $i: the access log does not show $name from the REALITY inbound to direct with no rule matched"
+    case "$i" in
+      1 | 2 | 4)
+        addr="$cn_ipv4"
+        [ "$i" != 4 ] || addr="$PRIVATE4"
+        [ "$CURL_HTTP" = 000 ] || fail "VT-30 $i: $name got an answer (HTTP $CURL_HTTP)"
+        grep -qF "blocked target: tcp:$addr:80" "$phase_dir/vt30-$i-error.txt" ||
+          fail "VT-30 $i: the error log has no blocked target tcp:$addr:80 for $name"
+        ;;
+      3)
+        { [ "$CURL_HTTP" = 404 ] && jq -se --arg h "$name" 'any(.[]; .plain and .requests[0].host == $h)' \
+          "$phase_dir/vt30-$i-standin.jsonl" >/dev/null; } ||
+          fail "VT-30 $i: $name did not get the stand-in's answer to an unknown Host"
+        ;;
+      5)
+        { [ "$CURL_RC" = 0 ] && [ "$CURL_HTTP" = 200 ] && grep -qx 'stand-in probe.example' "$phase_dir/vt30-$i.body" &&
+          jq -se 'any(.[]; .plain and .requests[0].host == "probe.example")' "$phase_dir/vt30-$i-standin.jsonl" \
+            >/dev/null; } || fail 'VT-30 5: http://probe.example/ over the node failed'
+        ;;
+    esac
+    edge_isolated "VT-30 $i" "vt30-$i" "$cn_domain" cn-ip.example private.example probe.example
+  done
+  ! grep -qF " > $PRIVATE4." "$phase_dir/vt30-4-syn.txt" || fail "VT-30 4: a SYN went to $PRIVATE4"
+  mihomo_log main
 }
 
-# VT-31: Mihomo in global mode over the node, as in VT-20. The geosite:cn
-# domain fails, routed from the REALITY inbound to blocked by a rule;
-# probe.example gets through, to direct.
+# VT-31 ①: tests/guest/udpsend.py sends ten datagrams through Mihomo's SOCKS5
+# UDP to the echo port of the geoip:cn address, as an address. The node
+# routes them from the REALITY inbound to direct with no rule matched, and
+# the finalRules of direct drop them without a log line, so the egress
+# isolation is the evidence that none left the guest.
 phase_vt31() {
-  local reality cn_domain
+  local reality cn_ipv4 total direct
   reality="$(xray_tag 443)"
-  cn_domain="$(geo_pick site cn)"
+  cn_ipv4="$(geo_pick ip cn)"
+  printf 'geoip:cn %s\n' "$cn_ipv4" >"$phase_dir/vt31-vectors.txt"
   mihomo_up main 7890
   edge_begin vt31
-  client_curl vt31-cn -x http://127.0.0.1:7890 "https://$cn_domain/"
-  local cn_rc="$CURL_RC" cn_code="$CURL_HTTP"
-  client_curl vt31-probe -x http://127.0.0.1:7890 http://probe.example/
+  ip netns exec vpsns-client python3 "$BUNDLE/tests/guest/udpsend.py" --proxy 127.0.0.1:7890 --host "$cn_ipv4" \
+    --port "$UDP_ECHO_PORT" --count 10 >"$phase_dir/vt31.jsonl"
   edge_end
   mihomo_log main
-  printf '%s\n' "$cn_domain: curl exit $cn_rc, HTTP $cn_code" "probe.example: curl exit $CURL_RC, HTTP $CURL_HTTP" \
-    >"$phase_dir/vt31.txt"
-  { [ "$cn_rc" != 0 ] || [ "$cn_code" != 200 ]; } || fail "VT-31: $cn_domain was reached over the node"
-  grep -qF "accepted tcp:$cn_domain:443 [$reality -> blocked]" "$phase_dir/vt31-access.txt" ||
-    fail "VT-31: the access log does not show $cn_domain routed from the REALITY inbound to blocked"
-  [ "$(grep -cF "tcp:$cn_domain:" "$phase_dir/vt31-access.txt")" = \
-    "$(grep -cF "tcp:$cn_domain:443 [$reality -> blocked]" "$phase_dir/vt31-access.txt")" ] ||
-    fail "VT-31: $cn_domain was also routed elsewhere"
-  { [ "$CURL_RC" = 0 ] && [ "$CURL_HTTP" = 200 ] && grep -qx 'stand-in probe.example' "$phase_dir/vt31-probe.body"; } ||
-    fail 'VT-31: http://probe.example/ over the node failed'
-  grep -qF "accepted tcp:probe.example:80 [$reality >> direct]" "$phase_dir/vt31-access.txt" ||
-    fail 'VT-31: the access log does not show probe.example from the REALITY inbound to direct'
+  jq -e '.sent == 10 and (has("error") | not)' "$phase_dir/vt31.jsonl" >/dev/null ||
+    fail "VT-31: the client did not send ten datagrams to $cn_ipv4"
+  total="$(grep -cF ' accepted udp:' "$phase_dir/vt31-access.txt" || true)"
+  direct="$(grep -cF " accepted udp:$cn_ipv4:$UDP_ECHO_PORT [$reality >> direct]" "$phase_dir/vt31-access.txt" || true)"
+  { [ "$total" -ge 1 ] && [ "$direct" = "$total" ]; } ||
+    fail "VT-31: not every UDP line of the access log ($direct of $total) is $cn_ipv4 from the REALITY inbound to direct"
+  edge_isolated VT-31 vt31
 }
 
 # ---------------------------------------------------------------------------
@@ -1866,10 +1988,6 @@ readonly FR13_INPUT="$PRIVATE/fr13.input"
 readonly STANDIN_RULE6='{"action":"allow","ip":["198.51.100.2","2001:db8:0:6::2"]}'
 readonly HOSTS_MARK='# vps-fr13'
 readonly ISOLATION_CHAIN=VPS-ISOLATION
-# The Xray error log of VT-34, a test deviation like the access log. 3X-UI
-# keeps only the file name and puts it in its log folder, the folder of the
-# access log.
-readonly XRAY_ERROR=/var/log/x-ui/error.log
 # VT-34: an address on the /64 that is not the stand-in's. The exception of
 # verification plan 3.6 names only the stand-in, so the finalRules of
 # ai-ipv6 block it as a private address.
@@ -1924,7 +2042,8 @@ phase_fr13_vt16() {
 # fr13_hosts NAME [4|6|ADDRESS]...: /etc/hosts maps NAME to the stand-in's
 # IPv4 address, its IPv6 address, another address, or, with nothing given,
 # to nothing; the lines carry HOSTS_MARK. Go reads the hosts file again at
-# most every five seconds, so the core sees the change after the wait.
+# most every five seconds, so the core sees the change after the wait. The
+# test names of m2-sni use it too (sni_names).
 fr13_hosts() {
   local name="$1" kind
   grep -vF -- " $name $HOSTS_MARK" /etc/hosts >"$PRIVATE/hosts.new" || true
@@ -1940,13 +2059,15 @@ fr13_hosts() {
 }
 
 # The dual-stack stand-in (verification plan 3.6), serving the two test
-# domains, and the deviations with both stand-in addresses.
+# domains, the deviations with both stand-in addresses, and the test names of
+# m2-sni for the regressions (detailed design 9.11).
 phase_fr13_prep() {
   local openai anthropic
   openai="$(geo_pick site openai)"
   anthropic="$(geo_pick site anthropic)"
   standin strict --listen6 "$STANDIN6" --udp-port "$UDP_ECHO_PORT" --host "$openai" --host "$anthropic"
   sni_prep "$STANDIN_RULE6"
+  sni_names
   capture standin-http4 curl -q -fsS --noproxy '*' --max-time 10 -o /dev/null -H 'Host: probe.example' \
     "http://$STANDIN/"
   expect_rc standin-http4 0
@@ -2047,11 +2168,19 @@ isolation_counts() {
 # the test domains DOMAIN; the rejected DNS queries and the names asked for
 # are archived, not judged.
 isolation_judge() {
-  local label="$1" name="$2" n domain
-  n="$(isolation_counts "$name")"
-  [ "${n#* }" = 0 ] || fail "$label: the egress isolation rejected ${n#* } connections other than DNS"
-  for domain in "${@:3}"; do
-    ! resolved_asked "$name" "$domain" || fail "$label: systemd-resolved was asked for $domain"
+  local counts
+  counts="$(isolation_counts "$2")"
+  isolation_passed "$1" "$2" "$counts" "${@:3}"
+}
+
+# isolation_passed LABEL NAME COUNTS DOMAIN...: COUNTS, the "DNS OTHER" of
+# isolation_counts NAME, has nothing but DNS, and the resolver's log that it
+# archived has no lookup of a DOMAIN.
+isolation_passed() {
+  local domain
+  [ "${3#* }" = 0 ] || fail "$1: the egress isolation rejected ${3#* } connections other than DNS"
+  for domain in "${@:4}"; do
+    ! resolved_asked "$2" "$domain" || fail "$1: systemd-resolved was asked for $domain"
   done
 }
 
@@ -2062,21 +2191,17 @@ resolved_asked() {
 }
 
 # fr13_begin NAME / fr13_end: edge_begin and edge_end for the dual-stack
-# stand-in: the new access log lines and stand-in records, and on the
-# guest's veth towards the stand-in the SYNs to the HTTP port and the UDP
-# datagrams to each of its two addresses. tcpdump's tcp[] does not reach into
-# IPv6, so SYNs are taken from the decoded flags. Every REALITY handshake
-# also makes the node reach its target, target.example on the stand-in's
-# IPv4 port 443, through the forwarder; those SYNs are counted apart. With
-# the error log of VT-34 on, also its new outbound lines.
-EDGE_ERROR=-1
+# stand-in: the new lines of the three logs (edge_logs), and on the guest's
+# veth towards the stand-in the SYNs to the HTTP port and the UDP datagrams
+# to each of its two addresses. The capture also keeps every other IPv6
+# packet: the guest's IPv6 default route uses this veth (VT-31 ②). tcpdump's
+# tcp[] does not reach into IPv6, so SYNs are taken from the decoded flags.
+# Every REALITY handshake also makes the node dial its target, target.example
+# on the stand-in's IPv4 port 443; those SYNs are counted apart.
 fr13_begin() {
   EDGE_NAME="$1"
-  EDGE_ACCESS="$(stat -c %s "$XRAY_ACCESS")"
-  EDGE_ERROR=-1
-  [ ! -f "$XRAY_ERROR" ] || EDGE_ERROR="$(stat -c %s "$XRAY_ERROR")"
-  EDGE_STANDIN="$(stat -c %s "$EVIDENCE/standin/connections.jsonl")"
-  tcpdump -Z root -i vps-standin0 -nn -U -w "$PRIVATE/edge-$1.pcap" "host $STANDIN or host $STANDIN6" \
+  edge_marks
+  tcpdump -Z root -i vps-standin0 -nn -U -w "$PRIVATE/edge-$1.pcap" "host $STANDIN or ip6" \
     2>"$PRIVATE/edge-$1.err" &
   EDGE_PID=$!
   for _ in $(seq 50); do
@@ -2091,16 +2216,7 @@ fr13_end() {
   sleep 3
   kill -INT "$EDGE_PID"
   wait "$EDGE_PID" || true
-  [ "$(stat -c %s "$XRAY_ACCESS")" -ge "$EDGE_ACCESS" ] || driver_fail "$n: the access log shrank during the case"
-  tail -c "+$((EDGE_ACCESS + 1))" "$XRAY_ACCESS" >"$phase_dir/$n-access.txt"
-  tail -c "+$((EDGE_STANDIN + 1))" "$EVIDENCE/standin/connections.jsonl" | grep -v '"event"' \
-    >"$phase_dir/$n-standin.jsonl" || true
-  if [ "$EDGE_ERROR" -ge 0 ]; then
-    [ "$(stat -c %s "$XRAY_ERROR")" -ge "$EDGE_ERROR" ] || driver_fail "$n: the error log shrank during the case"
-    # Only the outbound side, which the judgments of VT-34 read.
-    tail -c "+$((EDGE_ERROR + 1))" "$XRAY_ERROR" |
-      grep -E '\] (app/proxyman/outbound|proxy/freedom|transport/internet): ' >"$phase_dir/$n-error.txt" || true
-  fi
+  edge_logs "$n"
   for kind in 4 6; do
     address="$STANDIN"
     [ "$kind" = 4 ] || address="$STANDIN6"
@@ -2175,9 +2291,8 @@ fr13_only_target() {
 # request. The egress isolation is on throughout; tests/vm.py judges the two
 # check results.
 phase_vt32() {
-  local reality fwd openai anthropic seen
+  local reality openai anthropic seen
   reality="$(xray_tag 443)"
-  fwd="$(xray_tag 20443)"
   openai="$(geo_pick site openai)"
   anthropic="$(geo_pick site anthropic)"
   printf '%s\n' "geosite:openai: $openai" "geosite:anthropic: $anthropic" >"$phase_dir/vt32-domains.txt"
@@ -2187,12 +2302,10 @@ phase_vt32() {
   rm -f "$phase_dir/routes.jsonl"
   route_test openai "$reality" domain "$openai"
   route_test anthropic "$reality" domain "$anthropic"
-  route_test forwarder "$fwd" domain "$openai"
   jq -r '"\(.case) (\(.query)): matched \(.matched), outbound \(if .outboundTag == "" then "none" else .outboundTag end)"' \
     "$phase_dir/routes.jsonl" >"$phase_dir/vt32-routes.txt"
   route_is openai true ai-ipv6 || fail "VT-32: $openai from the REALITY inbound is not routed to ai-ipv6"
   route_is anthropic true ai-ipv6 || fail "VT-32: $anthropic from the REALITY inbound is not routed to ai-ipv6"
-  route_is forwarder true blocked || fail "VT-32: $openai from the forwarder is not routed to blocked"
 
   fr13_hosts "$openai" 4 6
   fr13_hosts "$anthropic" 4 6
@@ -2266,6 +2379,78 @@ phase_vt32_udp() {
   fr13_udp_judge 'VT-32 UDP' vt32-udp "$openai" "$anthropic"
 }
 
+# VT-32 ③ ④, sniffing (requirements D52; detailed design 9.9). Both test
+# domains on both stand-in addresses. ③ curl asks Mihomo's SOCKS5 ten times
+# for http://198.51.100.2/ with Host the first test domain; the URL names an
+# address and Mihomo has no sniffer, so the node gets the address. The
+# REALITY inbound sniffs the Host, and the FR-13 rule sends each request to
+# ai-ipv6 and so to the IPv6 stand-in; the access log keeps the address that
+# the inbound received. ④ tests/guest/quicinit.py builds a QUIC Initial whose
+# ClientHello names the first test domain, and udpsend.py sends it three
+# times to the stand-in's echo port, as an address, over Mihomo's SOCKS5 UDP
+# (XUDP to the node). ④ is only recorded: which stand-in got it, the
+# sniffed domains, the outbounds of the access log.
+phase_vt32_sniff() {
+  local reality openai anthropic i ok=0 v4 v6 sniffed
+  reality="$(xray_tag 443)"
+  openai="$(geo_pick site openai)"
+  anthropic="$(geo_pick site anthropic)"
+  printf '%s\n' "geosite:openai: $openai" "geosite:anthropic: $anthropic" >"$phase_dir/vt32-sniff-domains.txt"
+  stop_time_sync
+  isolation_on
+  fr13_hosts "$openai" 4 6
+  fr13_hosts "$anthropic" 4 6
+  mihomo_up main 7890
+  fr13_begin vt32-sniff-http
+  : >"$phase_dir/vt32-sniff-http.txt"
+  for i in $(seq 10); do
+    client_curl "vt32-sniff-http-$i" -x socks5://127.0.0.1:7890 -H "Host: $openai" "http://$STANDIN/"
+    printf '%s: curl exit %s, HTTP %s\n' "$i" "$CURL_RC" "$CURL_HTTP" >>"$phase_dir/vt32-sniff-http.txt"
+    if [ "$CURL_RC" = 0 ] && [ "$CURL_HTTP" = 200 ] && grep -qxF "stand-in $openai" "$phase_dir/vt32-sniff-http-$i.body"
+    then
+      ok=$((ok + 1))
+    fi
+  done
+  fr13_end
+  [ "$ok" = 10 ] || fail "VT-32 ③: $ok of 10 requests for http://$STANDIN/ with Host $openai succeeded"
+  jq -se --arg h "$openai" --arg l "$STANDIN6:80" '[.[] | select(.plain)]
+    | length == 10 and all(.[]; .local == $l and .requests[0].host == $h and .requests[0].status == 200)' \
+    "$phase_dir/vt32-sniff-http-standin.jsonl" >/dev/null ||
+    fail "VT-32 ③: the stand-in did not get exactly 10 HTTP connections for $openai on $STANDIN6"
+  fr13_only_target 'VT-32 ③' vt32-sniff-http
+  [ ! -s "$phase_dir/vt32-sniff-http-syn4.txt" ] || fail "VT-32 ③: a SYN went to the stand-in's IPv4 HTTP port"
+  sniffed="$(awk -v d="$openai" '$NF == d { n++ } END { print n + 0 }' "$phase_dir/vt32-sniff-http-sniffed.txt")"
+  [ "$sniffed" = 10 ] || fail "VT-32 ③: the error log has $sniffed lines that sniffed $openai, not 10"
+  [ "$(grep -cF "accepted tcp:$STANDIN:80 [$reality -> ai-ipv6]" "$phase_dir/vt32-sniff-http-access.txt")" = 10 ] ||
+    fail "VT-32 ③: the access log does not route each request for $STANDIN:80 from the REALITY inbound to ai-ipv6"
+
+  python3 "$BUNDLE/tests/guest/quicinit.py" --sni "$openai" --out "$PRIVATE/quic-initial.bin" \
+    >"$phase_dir/vt32-sniff-quic-packet.json" || driver_fail 'VT-32 ④: no QUIC Initial'
+  fr13_begin vt32-sniff-quic
+  ip netns exec vpsns-client python3 "$BUNDLE/tests/guest/udpsend.py" --proxy 127.0.0.1:7890 --host "$STANDIN" \
+    --port "$UDP_ECHO_PORT" --count 3 --payload "$PRIVATE/quic-initial.bin" >"$phase_dir/vt32-sniff-quic.jsonl"
+  fr13_end
+  mihomo_log main
+  v4="$(jq -s --arg l "$STANDIN:$UDP_ECHO_PORT" '[.[] | select(.udp and .local == $l and .size == 1200)] | length' \
+    "$phase_dir/vt32-sniff-quic-standin.jsonl")"
+  v6="$(jq -s --arg l "$STANDIN6:$UDP_ECHO_PORT" '[.[] | select(.udp and .local == $l and .size == 1200)] | length' \
+    "$phase_dir/vt32-sniff-quic-standin.jsonl")"
+  sniffed="$(awk -v d="$openai" '$NF == d { n++ } END { print n + 0 }' "$phase_dir/vt32-sniff-quic-sniffed.txt")"
+  {
+    printf 'client: %s\n' "$(cat "$phase_dir/vt32-sniff-quic.jsonl")"
+    printf 'the Initial at the IPv4 stand-in %s times, at the IPv6 stand-in %s times\n' "$v4" "$v6"
+    printf 'error log lines that sniffed %s: %s\n' "$openai" "$sniffed"
+    printf 'UDP lines of the access log:\n'
+    grep -F ' accepted udp:' "$phase_dir/vt32-sniff-quic-access.txt" | sed -E 's/^.* accepted //' | sort | uniq -c || true
+    if [ "$v6" -gt 0 ]; then
+      printf 'recorded: QUIC over XUDP is sniffed to its domain (verification plan VT-32 ④)\n'
+    else
+      printf 'recorded: QUIC over XUDP is not sniffed to its domain (verification plan VT-32 ④)\n'
+    fi
+  } >"$phase_dir/vt32-sniff-quic.txt"
+  isolation_judge 'VT-32 sniffing' vt32-sniff "$openai" "$anthropic"
+}
+
 # fr13_udp_hosts NAME...: Mihomo's hosts table for the UDP cases, each NAME
 # to both stand-in addresses.
 fr13_udp_hosts() {
@@ -2324,14 +2509,15 @@ fr13_one_address() {
 # stand-in literals from the REALITY inbound does not give ai-ipv6; a test
 # domain with only the IPv4 stand-in in the hosts file still goes to ai-ipv6,
 # which reaches it over IPv4 (ForceIPv6v4 falls back when there is no IPv6
-# address); probe.example goes to direct and the geosite:cn domain of VT-30
-# to blocked, by the access log. The egress isolation is on throughout.
+# address); probe.example goes to direct, by the access log; cn-ip.example
+# is blocked by the finalRules of direct, by the error log (detailed design
+# 9.8). The egress isolation is on throughout.
 phase_vt33() {
-  local reality openai cn_domain cn_rc cn_code
+  local reality openai cn_ipv4 cn_rc cn_code
   reality="$(xray_tag 443)"
   openai="$(geo_pick site openai)"
-  cn_domain="$(geo_pick site cn)"
-  printf '%s\n' "geosite:openai: $openai" "geosite:cn: $cn_domain" >"$phase_dir/vt33-domains.txt"
+  cn_ipv4="$(geo_pick ip cn)"
+  printf '%s\n' "geosite:openai: $openai" "geoip:cn: $cn_ipv4" >"$phase_dir/vt33-domains.txt"
   fr13_one_address
   stop_time_sync
   isolation_on
@@ -2353,24 +2539,21 @@ phase_vt33() {
   fr13_tcp VT-33 vt33-v4only "$openai" 10 4
 
   fr13_begin vt33-others
-  client_curl vt33-cn -x http://127.0.0.1:7890 "https://$cn_domain/"
+  client_curl vt33-cn --max-time 15 -x http://127.0.0.1:7890 http://cn-ip.example/
   cn_rc="$CURL_RC" cn_code="$CURL_HTTP"
   client_curl vt33-probe -x http://127.0.0.1:7890 http://probe.example/
   fr13_end
   mihomo_log main
-  printf '%s\n' "$cn_domain: curl exit $cn_rc, HTTP $cn_code" "probe.example: curl exit $CURL_RC, HTTP $CURL_HTTP" \
+  printf '%s\n' "cn-ip.example: curl exit $cn_rc, HTTP $cn_code" "probe.example: curl exit $CURL_RC, HTTP $CURL_HTTP" \
     >"$phase_dir/vt33-others.txt"
-  { [ "$cn_rc" != 0 ] || [ "$cn_code" != 200 ]; } || fail "VT-33: $cn_domain was reached over the node"
-  grep -qF "accepted tcp:$cn_domain:443 [$reality -> blocked]" "$phase_dir/vt33-others-access.txt" ||
-    fail "VT-33: the access log does not show $cn_domain routed from the REALITY inbound to blocked"
-  [ "$(grep -cF "tcp:$cn_domain:" "$phase_dir/vt33-others-access.txt")" = \
-    "$(grep -cF "tcp:$cn_domain:443 [$reality -> blocked]" "$phase_dir/vt33-others-access.txt")" ] ||
-    fail "VT-33: $cn_domain was also routed elsewhere"
+  [ "$cn_code" = 000 ] || fail "VT-33: cn-ip.example got an answer (HTTP $cn_code)"
+  error_line_has vt33-others "blocked target: tcp:$cn_ipv4:80" ||
+    fail "VT-33: the error log has no blocked target tcp:$cn_ipv4:80 for cn-ip.example"
   { [ "$CURL_RC" = 0 ] && [ "$CURL_HTTP" = 200 ] && grep -qx 'stand-in probe.example' "$phase_dir/vt33-probe.body"; } ||
     fail 'VT-33: http://probe.example/ over the node failed'
   grep -qF "accepted tcp:probe.example:80 [$reality >> direct]" "$phase_dir/vt33-others-access.txt" ||
     fail 'VT-33: the access log does not show probe.example from the REALITY inbound to direct'
-  isolation_judge VT-33 vt33 "$openai"
+  isolation_judge VT-33 vt33 "$openai" cn-ip.example
 }
 
 # VT-33 ②: the same overlay deployed with FR-13 off.
@@ -2476,10 +2659,11 @@ vt34_case() {
   error_line_has "$case" "${@:4}" || fail "VT-34 $case: no outbound line of the Xray error log has: ${*:4}"
 }
 
-# VT-34, on the overlay with FR-13 enabled. The Xray error log goes on at Info
-# first, a test deviation: the outbound logs its failures at that level. A
-# test domain with both stand-in addresses then fails in each case: the IPv6
-# stand-in refuses; it drops (Xray dials five times, up to 16 s each, so the
+# VT-34, on the overlay with FR-13 enabled. The Xray error log is on at Info
+# since fr13-prep (sni_prep), a test deviation: the outbound logs its
+# failures at that level. A test domain with both stand-in addresses fails
+# in each case: the IPv6 stand-in refuses; it drops (Xray dials five times,
+# up to 16 s each, so the
 # client waits longer than that); the AAAA is another address of the /64,
 # which the finalRules of ai-ipv6 block; the guest has no IPv6 address or
 # route, where UDP is judged as in VT-32 (D40), a test domain with only the
@@ -2495,20 +2679,8 @@ phase_vt34() {
   printf '%s\n' "geosite:openai: $openai" "geosite:anthropic: $anthropic" >"$phase_dir/vt34-domains.txt"
   fr13_one_address
   stop_time_sync
-  panel_login
-  template_edit '.log.error = "'"$XRAY_ERROR"'" | .log.loglevel = "info"'
-  wait_port 443 exposed
-  wait_port 20443 loopback
-  wait_xui_stable
-  for _ in $(seq 60); do
-    [ ! -e "$XRAY_ERROR" ] || break
-    sleep 1
-  done
-  jq -e --arg e "$XRAY_ERROR" '.log.error == $e and .log.loglevel == "info"' "$XRAY_CONFIG" >/dev/null ||
-    fail 'the generated Xray config does not have the error log at Info'
-  [ -f "$XRAY_ERROR" ] || fail "Xray did not create $XRAY_ERROR"
-  printf '%s\n' "deviation: the Xray error log is on at $XRAY_ERROR with loglevel info (VT-34)" \
-    >"$phase_dir/deviations.txt"
+  { jq -e --arg e "$XRAY_ERROR" '.log.error == $e and .log.loglevel == "info"' "$XRAY_CONFIG" >/dev/null &&
+    [ -f "$XRAY_ERROR" ]; } || fail "the Xray error log is not on at $XRAY_ERROR with loglevel info"
   isolation_on
   fr13_hosts "$openai" 4 6
   mihomo_up main 7890
@@ -2557,6 +2729,39 @@ phase_vt34() {
     fail "VT-34 vt34-nodns: the egress isolation rejected ${n% *} DNS queries and ${n#* } other connections; expected DNS queries only"
   resolved_asked vt34-nodns "$openai" || fail "VT-34 vt34-nodns: the resolver's log has no lookup of $openai"
   ! resolved_asked vt34-nodns "$anthropic" || fail "VT-34 vt34-nodns: systemd-resolved was asked for $anthropic"
+}
+
+# VT-31 ② (detailed design 9.11), on the overlay with FR-13 enabled: the
+# first test domain only on the geoip:cn IPv6 address goes to ai-ipv6, whose
+# finalRules block it: the error log has the blocked target and the client
+# gets no answer; no SYN to that address shows on the veth that the guest's
+# IPv6 default route uses. The hosts record goes back to both stand-in
+# addresses afterwards.
+phase_vt31_ipv6() {
+  local reality openai cn_ipv6
+  reality="$(xray_tag 443)"
+  openai="$(geo_pick site openai)"
+  cn_ipv6="$(geo_pick ip6 cn)"
+  printf '%s\n' "geosite:openai: $openai" "geoip:cn IPv6: $cn_ipv6" >"$phase_dir/vt31-ipv6-vectors.txt"
+  fr13_one_address
+  stop_time_sync
+  isolation_on
+  fr13_hosts "$openai" "$cn_ipv6"
+  mihomo_up main 7890
+  fr13_begin vt31-ipv6
+  client_curl vt31-ipv6 --max-time 15 -x http://127.0.0.1:7890 "http://$openai/"
+  fr13_end
+  mihomo_log main
+  fr13_hosts "$openai" 4 6
+  tcpdump -nn -tt -r "$PRIVATE/edge-vt31-ipv6.pcap" "tcp and dst host $cn_ipv6" 2>/dev/null |
+    awk '/Flags \[S\],/' >"$phase_dir/vt31-ipv6-syn.txt"
+  [ "$CURL_HTTP" = 000 ] || fail "VT-31 ②: $openai got an answer (HTTP $CURL_HTTP)"
+  error_line_has vt31-ipv6 "blocked target: tcp:[$cn_ipv6]:80" ||
+    fail "VT-31 ②: the error log has no blocked target tcp:[$cn_ipv6]:80"
+  grep -qF "accepted tcp:$openai:80 [$reality -> ai-ipv6]" "$phase_dir/vt31-ipv6-access.txt" ||
+    fail "VT-31 ②: the access log does not route the request for $openai from the REALITY inbound to ai-ipv6"
+  [ ! -s "$phase_dir/vt31-ipv6-syn.txt" ] || fail "VT-31 ②: a SYN went to $cn_ipv6"
+  isolation_judge 'VT-31 ②' vt31-ipv6 "$openai"
 }
 
 # ---------------------------------------------------------------------------
