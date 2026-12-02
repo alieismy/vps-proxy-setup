@@ -15,6 +15,10 @@ if, it stops there, and a client that stops leaves most of each body unsent.
 --early, with --large, moves the difference one byte earlier, to the last byte
 that target-check reads, so the bodies compare equal only if it reads less.
 --http1-only offers only http/1.1 in ALPN, so an h2 client falls back to it.
+--curve NAME offers only that key exchange group, in TLS 1.3 as in TLS 1.2
+(VT-80: a stand-in without X25519). --root-redirect LOCATION answers / with a
+302 to LOCATION, and --root-status CODE answers / with CODE; other paths are
+served as usual, so a redirect to /ok ends in 200 (VT-80).
 --delay SECONDS holds every HTTP response that long; --arrivals FILE gets a
 line as each request arrives, before that wait, so that a client can be
 interrupted while it waits for the response.
@@ -22,7 +26,8 @@ interrupted while it waits for the response.
 cases use it for the domains they pick at run time (verification plan 3.6).
 --listen6 ADDRESS also serves the plain HTTP port on that IPv6 address, and
 --udp-port PORT echoes UDP datagrams on --listen and on --listen6: the
-dual-stack stand-in of the FR-13 cases.
+dual-stack stand-in of the FR-13 cases. --tls6 serves the TLS port on the
+--listen6 address as well (the IPv6 part of VT-80).
 
 Every TCP connection is logged as one JSON line: time, peer, SNI, ALPN and,
 for each request, the protocol, the Host or :authority received, the path,
@@ -48,7 +53,7 @@ BODIES = {
     'other.example': b'stand-in other.example\n',
     'probe.example': b'stand-in probe.example\n',
 }
-REASONS = {200: 'OK', 404: 'Not Found'}
+REASONS = {200: 'OK', 302: 'Found', 403: 'Forbidden', 404: 'Not Found'}
 PREFIX = 4 << 20  # VPS_BODY_MAX in lib/vps-proxy-setup/target.sh
 LARGE = 32 << 20
 
@@ -63,6 +68,8 @@ class StandIn:
         self.large = args.large
         self.delay = args.delay
         self.arrivals = args.arrivals
+        self.root_redirect = args.root_redirect
+        self.root_status = args.root_status
         # Large: the host name sits right at PREFIX (one byte before it with
         # --early), and the two names differ in their first byte.
         split = PREFIX - 1 if args.early else PREFIX
@@ -77,6 +84,9 @@ class StandIn:
         self.ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         self.ctx.load_cert_chain(args.cert, args.key)
         self.ctx.set_alpn_protocols(['http/1.1'] if args.http1_only else ['h2', 'http/1.1'])
+        if args.curve:
+            # SSL_CTX_set1_groups with OpenSSL 3: the groups of TLS 1.3 too.
+            self.ctx.set_ecdh_curve(args.curve)
         self.ctx.sni_callback = self.on_sni
 
     def on_sni(self, conn, name, _ctx):
@@ -92,10 +102,16 @@ class StandIn:
             with self.log_lock, open(self.arrivals, 'a', encoding='utf-8') as f:
                 f.write(f'{time.time():.3f} {proto}\n')
 
-    def route(self, sni, host, plain=False):
+    def route(self, sni, host, plain=False, path='/'):
+        """(status, body, extra headers) of a request."""
         name = sni if self.mode == 'strict' and not plain else (host or '').rsplit(':', 1)[0].lower()
         body = self.bodies.get(name or '')
-        return (200, body) if body else (404, b'not found\n')
+        if body and not plain and path == '/':
+            if self.root_redirect:
+                return 302, b'', [('location', self.root_redirect)]
+            if self.root_status:
+                return self.root_status, b'forbidden\n', []
+        return (200, body, []) if body else (404, b'not found\n', [])
 
     @staticmethod
     def h2_body(conn, h2c, stream_id, body):
@@ -130,14 +146,15 @@ class StandIn:
             key, _, value = line.partition(':')
             headers[key.strip().lower()] = value.strip()
         host = headers.get('host', '')
-        status, body = self.route(sni, host, record.get('plain', False))
+        path = words[1] if len(words) > 1 else ''
+        status, body, extra = self.route(sni, host, record.get('plain', False), path)
         self.arrived('http/1.1')
         time.sleep(self.delay)
         # Logged before the body: a client that stops reading ends the send.
-        request = {'proto': 'http/1.1', 'host': host, 'path': words[1] if len(words) > 1 else '',
-                   'status': status, 'complete': False}
+        request = {'proto': 'http/1.1', 'host': host, 'path': path, 'status': status, 'complete': False}
         record['requests'].append(request)
-        conn.sendall(f'HTTP/1.1 {status} {REASONS[status]}\r\nContent-Type: text/plain\r\n'
+        fields = ''.join(f'{key}: {value}\r\n' for key, value in extra)
+        conn.sendall(f'HTTP/1.1 {status} {REASONS[status]}\r\nContent-Type: text/plain\r\n{fields}'
                      f'Content-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode())
         conn.sendall(body)
         request['complete'] = True
@@ -159,14 +176,15 @@ class StandIn:
                 if isinstance(event, h2.events.RequestReceived):
                     headers = {text(k): text(v) for k, v in event.headers}
                     authority = headers.get(':authority', '')
-                    status, body = self.route(sni, authority)
+                    path = headers.get(':path', '')
+                    status, body, extra = self.route(sni, authority, path=path)
                     self.arrived('h2')
                     time.sleep(self.delay)
                     request = {'proto': 'h2', 'authority': authority, 'host': headers.get('host'),
-                               'path': headers.get(':path', ''), 'status': status, 'complete': False}
+                               'path': path, 'status': status, 'complete': False}
                     record['requests'].append(request)
                     h2c.send_headers(event.stream_id, [(':status', str(status)), ('content-type', 'text/plain'),
-                                                       ('content-length', str(len(body)))])
+                                                       *extra, ('content-length', str(len(body)))])
                     try:
                         self.h2_body(conn, h2c, event.stream_id, body)
                     except h2.exceptions.ProtocolError as e:
@@ -227,11 +245,15 @@ def main():
                         help='the same 4 MiB before every body and 32 MiB after it')
     parser.add_argument('--early', action='store_true', help='with --large, the bodies differ one byte earlier')
     parser.add_argument('--http1-only', action='store_true', help='offer only http/1.1 in ALPN')
+    parser.add_argument('--curve', help='offer only this key exchange group, e.g. prime256v1')
+    parser.add_argument('--root-redirect', help='answer / with a 302 to this location')
+    parser.add_argument('--root-status', type=int, choices=[403], help='answer / with this status')
     parser.add_argument('--delay', type=float, default=0, help='seconds to hold every HTTP response')
     parser.add_argument('--arrivals', help='file that gets a line as each request arrives')
     parser.add_argument('--listen', default='198.51.100.2')
     parser.add_argument('--listen6', help='also serve plain HTTP, and UDP with --udp-port, on this IPv6 address')
     parser.add_argument('--udp-port', type=int, help='echo UDP datagrams on this port')
+    parser.add_argument('--tls6', action='store_true', help='serve the TLS port on the --listen6 address too')
     parser.add_argument('--host', action='append', default=[], help='another host, body "stand-in HOST"')
     parser.add_argument('--port', type=int, default=443)
     parser.add_argument('--http-port', type=int, default=80, help='plain HTTP/1.1, routed by Host')
@@ -239,6 +261,8 @@ def main():
     parser.add_argument('--key', required=True)
     parser.add_argument('--log', required=True)
     args = parser.parse_args()
+    if args.tls6 and not args.listen6:
+        parser.error('--tls6 needs --listen6')
     server = StandIn(args)
     addresses = [(socket.AF_INET, args.listen)] + ([(socket.AF_INET6, args.listen6)] if args.listen6 else [])
     plains = [socket.create_server((address, args.http_port), family=family, backlog=64)
@@ -248,6 +272,7 @@ def main():
         udp = socket.socket(family, socket.SOCK_DGRAM)
         udp.bind((address, args.udp_port))
         udps.append(udp)
+    tls6 = [socket.create_server((args.listen6, args.port), family=socket.AF_INET6, backlog=64)] if args.tls6 else []
     with socket.create_server((args.listen, args.port), backlog=64) as sock:
         server.log({'time': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'mode': args.mode, 'event': 'start'})
 
@@ -258,6 +283,8 @@ def main():
 
         for plain in plains:
             threading.Thread(target=accept, args=(plain, True), daemon=True).start()
+        for listener in tls6:
+            threading.Thread(target=accept, args=(listener, False), daemon=True).start()
         for udp in udps:
             threading.Thread(target=server.echo, args=(udp,), daemon=True).start()
         accept(sock, False)

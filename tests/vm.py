@@ -846,7 +846,7 @@ def m2_fr13(ctx, main):
         guest.phase('fr13-boot', required=True, script='m2.sh')
         guest.phase('fr13-prep', required=True, script='m2.sh')
         for name in ('vt32', 'vt32-udp', 'vt32-sniff', 'vt33', 'vt34', 'vt20', 'vt23', 'vt24', 'vt25', 'vt26', 'vt30',
-                     'vt31', 'vt31-ipv6'):
+                     'vt31', 'vt31-ipv6', 'vt80-ipv6'):
             guest.phase(name, script='m2.sh')
         guest.poweroff()
     out = ctx.evidence / 'fr13-cases/guest/vt32'

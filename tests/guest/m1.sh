@@ -27,6 +27,14 @@ readonly CA_TRUSTED=/usr/local/share/ca-certificates/vps-proxy-setup-test-ca.crt
 readonly XUI_DB=/etc/x-ui/x-ui.db
 readonly XUI_RESULT=/etc/x-ui/install-result.env
 readonly STANDIN=198.51.100.2
+# VT-80 (requirement D51): another IPv4 address of target.example, on the
+# stand-in's veth without a service, and an IPv6 address of it, which the main
+# configuration cannot reach.
+readonly VT80_EXTRA4=198.51.100.3
+readonly VT80_EXTRA6=2001:db8:0:6::2
+readonly VT80_MARK='# vps-vt80'
+# The items target-check runs at each address, tls.group (INFO) aside.
+readonly TC_ADDR_GATES=(tls.handshake tls.version tls.alpn tls.cert http.root probe.host probe.authority)
 # Plan bandwidth for vps-tuning in Mbps; any value in its range will do here.
 readonly TUNING_PORT=100
 # A flag (two regional indicators) and text; the second also has CJK characters.
@@ -796,9 +804,44 @@ record_ok() {
   [ "$(stat -c '%F %u %a' /etc/vps-proxy-setup)" = 'directory 0 700' ] || fail 'result directory mode'
   [ "$(stat -c '%F %u %a' /etc/vps-proxy-setup/target-check)" = 'directory 0 700' ] || fail 'result directory mode'
   [ "$(stat -c '%F %u %a' "$file")" = 'regular file 0 600' ] || fail 'result file mode'
-  { grep -qx 'format=1' "$file" && grep -qx 'target=target.example' "$file" && grep -qx "result=$1" "$file"; } ||
-    fail "the result file does not say result=$1"
+  { grep -qx 'format=2' "$file" && grep -qx 'target=target.example' "$file" && grep -qx "result=$1" "$file" &&
+    grep -qx "address=ipv4 $STANDIN" "$file"; } || fail "the result file does not say result=$1"
   cp "$file" "$phase_dir/record-$2.txt"
+}
+
+# expect_addr NAME ADDRESS LEVEL ID...: the line of each item gives LEVEL at ADDRESS.
+expect_addr() {
+  local name="$1" addr="$2" level="$3" id
+  shift 3
+  for id in "$@"; do
+    grep -E "^\[[A-Z]+\] ${id//./\\.} " "$phase_dir/$name.out" | grep -qF -- "$addr $level：" ||
+      fail "$name: $id does not give $level at $addr"
+  done
+}
+
+# vt80_hosts ADDRESS: /etc/hosts gives target.example ADDRESS as well, in a
+# line that carries VT80_MARK; with no ADDRESS, the line goes.
+vt80_hosts() {
+  grep -vF -- " $VT80_MARK" /etc/hosts >"$PRIVATE/hosts.new" || true
+  [ "$#" -eq 0 ] || printf '%s target.example %s\n' "$1" "$VT80_MARK" >>"$PRIVATE/hosts.new"
+  cat "$PRIVATE/hosts.new" >/etc/hosts
+}
+
+# The stand-in with --curve prime256v1: a client that offers P-256 completes a
+# TLS 1.3 handshake, one that offers only X25519 does not (VR-9).
+p256_driver() {
+  local group out
+  for group in P-256 X25519; do
+    out="$(timeout 15 openssl s_client -connect "$STANDIN:443" -servername target.example -groups "$group" \
+      </dev/null 2>&1)" || true
+    if [[ "$out" == *$'\nNew, TLSv1.3'* ]]; then
+      printf '%s handshake\n' "$group"
+    else
+      printf '%s no handshake\n' "$group"
+    fi
+  done >"$phase_dir/vt80-p256-driver.txt"
+  [ "$(cat "$phase_dir/vt80-p256-driver.txt")" = $'P-256 handshake\nX25519 no handshake' ] ||
+    fail 'vt80-p256: the stand-in does not offer P-256 alone'
 }
 
 # target_case NAME RC CMD_ARGS...: target-check between snapshots; only its
@@ -820,7 +863,8 @@ target_case() {
 }
 
 # Every TCP and UDP packet of the capture is between the guest and
-# 198.51.100.2:443; the stand-in saw only the SNI target.example, and in
+# 198.51.100.2:443, or 198.51.100.3:443 of vt80-extra4, which got a SYN;
+# no DNS query, no IPv6. The stand-in saw only the SNI target.example, and in
 # cross mode Host and :authority other.example (DO-8). Only time, addresses
 # and ports of the capture are archived (verification plan 6).
 judge_capture() {
@@ -830,24 +874,27 @@ import json, re, sys
 
 capture, standin, out, flows = sys.argv[1:]
 flow = re.compile(r'\bIP6? (\S+) > (\S+?): ')
-peer = '198.51.100.2.443'
-unexpected, syn, packets, kept = [], 0, 0, []
+peer, extra = '198.51.100.2.443', '198.51.100.3.443'
+unexpected, syn, syn_extra, packets, kept = [], 0, 0, 0, []
 for line in open(capture):
     packets += 1
     m = flow.search(line)
     src, dst = m.groups() if m else ('?', '?')
     kept.append(f'{line.split()[0]} {src} > {dst}\n')
-    if not ((src == peer and dst.startswith('198.51.100.1.')) or (dst == peer and src.startswith('198.51.100.1.'))):
+    if not ((src in (peer, extra) and dst.startswith('198.51.100.1.')) or
+            (dst in (peer, extra) and src.startswith('198.51.100.1.'))):
         unexpected.append(f'{line.split()[0]} {src} > {dst}')
-    elif dst == peer and 'Flags [S]' in line:
-        syn += 1
+    elif 'Flags [S]' in line:
+        syn += dst == peer
+        syn_extra += dst == extra
 with open(flows, 'w') as f:
     f.writelines(kept)
 records = [json.loads(l) for l in open(standin) if l.strip()]
 conns = [r for r in records if 'peer' in r]
 snis = sorted({str(r.get('sni')) for r in conns})
 cross = [q for r in conns if r.get('mode') == 'cross' for q in r['requests']]
-summary = {'packets': packets, 'connections_to_standin': syn, 'unexpected': unexpected,
+summary = {'packets': packets, 'connections_to_standin': syn, 'connections_to_extra': syn_extra,
+           'unexpected': unexpected,
            'standin_connections': len(conns), 'standin_sni': snis,
            'cross_h1_hosts': sorted({q.get('host') for q in cross if q['proto'] == 'http/1.1'}),
            'cross_h2_authorities': sorted({q.get('authority') for q in cross if q['proto'] == 'h2'}),
@@ -857,9 +904,11 @@ with open(out, 'w') as f:
 print(json.dumps(summary, indent=1))
 problems = []
 if unexpected:
-    problems.append('packets other than to 198.51.100.2:443')
+    problems.append('packets other than to 198.51.100.2:443 and 198.51.100.3:443')
 if syn == 0:
     problems.append('no connection to the stand-in captured')
+if syn_extra == 0:
+    problems.append('no connection to 198.51.100.3:443 captured')
 if snis != ['target.example']:
     problems.append('an SNI other than target.example')
 if 'other.example' not in summary['cross_h1_hosts']:
@@ -880,9 +929,13 @@ phase_vt80() {
 
   trust_ca on
   target_case vt80-trusted 0 target.example
-  expect_report vt80-trusted PASS root deps tls.handshake tls.version tls.alpn tls.cert http.root probe.host \
-    probe.authority
+  expect_report vt80-trusted PASS root deps "${TC_ADDR_GATES[@]}"
+  # Each item gives its result at the one address, in the output and in the record.
+  expect_addr vt80-trusted "$STANDIN" PASS "${TC_ADDR_GATES[@]}"
+  expect_addr vt80-trusted "$STANDIN" INFO tls.group
   record_ok PASS trusted
+  [ "$(grep -cE "^check\.[a-z.]+=(PASS|INFO) $STANDIN (PASS|INFO)：" "$phase_dir/record-trusted.txt")" -eq 8 ] ||
+    fail 'vt80-trusted: the record does not give the eight items at the address'
 
   # VT-80: without the test CA the certificate is invalid; the HTTP checks still run.
   trust_ca off
@@ -905,6 +958,60 @@ phase_vt80() {
   expect_report vt81-cross-default PASS probe.host probe.authority
   standin strict
 
+  # VT-80 (requirement D51): the gates of detailed design 5, one change of
+  # the stand-in or of the hosts file at a time, each undone after its case.
+  standin strict --curve prime256v1
+  p256_driver
+  target_case vt80-p256 1 target.example
+  expect_fails vt80-p256 tls.handshake
+  expect_report vt80-p256 SKIP tls.version tls.alpn tls.cert http.root probe.host probe.authority
+  record_ok FAIL p256
+
+  # A redirect to another path of the same host name, which returns 200.
+  standin strict --root-redirect /ok
+  target_case vt80-redirect 0 target.example
+  expect_report vt80-redirect PASS "${TC_ADDR_GATES[@]}"
+  expect_text vt80-redirect "$STANDIN PASS：/ 经 1 次同一主机名的跳转到 /ok，返回 200"
+  record_ok PASS redirect
+
+  standin strict --root-redirect https://other.example/
+  target_case vt80-redirect-other 1 target.example
+  expect_fails vt80-redirect-other http.root
+  expect_text vt80-redirect-other "$STANDIN FAIL：/ 返回 302，跳转到别的主机名 other.example"
+  record_ok FAIL redirect-other
+
+  standin strict --root-status 403
+  target_case vt80-403 1 target.example
+  expect_fails vt80-403 http.root
+  expect_text vt80-403 "$STANDIN FAIL：/ 返回 403"
+  record_ok FAIL 403
+  standin strict
+
+  # A second IPv4 address without a service: it alone does not pass.
+  ip -n vpsns-standin addr add "$VT80_EXTRA4/24" dev eth0
+  vt80_hosts "$VT80_EXTRA4"
+  target_case vt80-extra4 1 target.example
+  vt80_hosts
+  ip -n vpsns-standin addr del "$VT80_EXTRA4/24" dev eth0
+  expect_fails vt80-extra4 tls.handshake
+  expect_text vt80-extra4 "$VT80_EXTRA4 FAIL：5 次只提供 X25519 的 TLS 握手全部失败"
+  expect_addr vt80-extra4 "$STANDIN" PASS "${TC_ADDR_GATES[@]}"
+  expect_addr vt80-extra4 "$VT80_EXTRA4" SKIP tls.version tls.alpn tls.cert http.root probe.host probe.authority
+  record_ok FAIL extra4
+  grep -qx "address=ipv4 $VT80_EXTRA4" "$phase_dir/record-extra4.txt" ||
+    fail 'vt80-extra4: the record does not list the second address'
+
+  # An IPv6 address: the main configuration has no usable IPv6, so it is not
+  # checked and the result still passes.
+  vt80_hosts "$VT80_EXTRA6"
+  target_case vt80-extra6 0 target.example
+  vt80_hosts
+  expect_report vt80-extra6 PASS "${TC_ADDR_GATES[@]}"
+  expect_text vt80-extra6 'IPv6 地址未测（本机没有可用的 IPv6）'
+  record_ok PASS extra6
+  grep -qx "address=ipv6 $VT80_EXTRA6 未测：本机没有可用的 IPv6" "$phase_dir/record-extra6.txt" ||
+    fail 'vt80-extra6: the record does not list the IPv6 address as not checked'
+
   stop_capture
   start_time_sync
   judge_capture
@@ -916,7 +1023,8 @@ phase_vt80() {
   standin cross --large
   target_case vt81-large 0 target.example --probe-host other.example
   expect_report vt81-large PASS http.root probe.host probe.authority
-  [ "$(grep -cE '^\[PASS\] probe\.(host|authority) +探测请求返回 200，内容与基准相同' "$phase_dir/vt81-large.out")" -eq 2 ] ||
+  [ "$(grep -cE "^\[PASS\] probe\.(host|authority) +$STANDIN PASS：探测请求返回 200，内容与基准相同" \
+    "$phase_dir/vt81-large.out")" -eq 2 ] ||
     fail 'vt81-large: the probes did not compare equal on the first 4 MiB'
   # The other bound: the bodies differ at the last byte of the first 4 MiB,
   # which a read or comparison of less would miss.
@@ -932,12 +1040,13 @@ phase_vt80() {
     "$EVIDENCE/standin/connections.jsonl" >/dev/null || fail 'vt81-large: a body was sent to the end'
 
   # A target without h2: curl --http2 falls back to HTTP/1.1, which the h2
-  # requests must not take as their answer.
+  # requests must not take as their answer; http.root does not pass then
+  # (requirement D51).
   standin strict --http1-only
   target_case vt80-http1 1 target.example
-  expect_fails vt80-http1 tls.alpn
+  expect_fails vt80-http1 tls.alpn http.root
   expect_report vt80-http1 PASS tls.handshake tls.cert probe.host
-  expect_report vt80-http1 WARN http.root probe.authority
+  expect_report vt80-http1 WARN probe.authority
   [ "$(grep -c '没有协商到 HTTP/2' "$phase_dir/vt80-http1.out")" -eq 2 ] ||
     fail 'vt80-http1: http.root and probe.authority do not both report the missing HTTP/2'
   record_ok FAIL http1

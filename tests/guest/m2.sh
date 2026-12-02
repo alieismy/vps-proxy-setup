@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck source-path=SCRIPTDIR
 # Guest side of the M2 VM tests (detailed design 9, 19; verification plan
-# VT-10 to VT-13, VT-15 to VT-18, VT-20 to VT-34, VT-70, VT-71). Sources
+# VT-10 to VT-13, VT-15 to VT-18, VT-20 to VT-34, VT-70, VT-71 and the IPv6
+# part of VT-80). Sources
 # tests/guest/m1.sh for its helpers and the phases of the main configuration; tests/vm.py runs one phase per SSH session. The
 # guest is the main configuration with the namespaces, the stand-in and a
 # fresh target-check result of the m1 phase network and the phase m2-prep.
@@ -2762,6 +2763,36 @@ phase_vt31_ipv6() {
     fail "VT-31 ②: the access log does not route the request for $openai from the REALITY inbound to ai-ipv6"
   [ ! -s "$phase_dir/vt31-ipv6-syn.txt" ] || fail "VT-31 ②: a SYN went to $cn_ipv6"
   isolation_judge 'VT-31 ②' vt31-ipv6 "$openai"
+}
+
+# The IPv6 part of VT-80 (detailed design 9.11), after the regressions on the
+# overlay with FR-13 enabled, where the guest has one usable IPv6 address:
+# the IPv6 stand-in also serves TLS on 443 and target.example gets its
+# address; then instead GUEST6_EXTRA, which fr13_one_address took from the
+# guest, on the stand-in's veth without a service.
+phase_vt80_ipv6() {
+  local openai anthropic
+  openai="$(geo_pick site openai)"
+  anthropic="$(geo_pick site anthropic)"
+  fr13_one_address
+  standin strict --listen6 "$STANDIN6" --udp-port "$UDP_ECHO_PORT" --host "$openai" --host "$anthropic" --tls6
+  fr13_hosts target.example 6
+  target_case vt80-ipv6 0 target.example
+  expect_addr vt80-ipv6 "$STANDIN" PASS "${TC_ADDR_GATES[@]}"
+  expect_addr vt80-ipv6 "$STANDIN6" PASS "${TC_ADDR_GATES[@]}"
+  record_ok PASS ipv6
+  grep -qx "address=ipv6 $STANDIN6" "$phase_dir/record-ipv6.txt" ||
+    fail 'VT-80: the record does not list the IPv6 stand-in as checked'
+  ip -n vpsns-standin -6 addr add "$GUEST6_EXTRA/64" dev eth0 nodad
+  fr13_hosts target.example "$GUEST6_EXTRA"
+  target_case vt80-ipv6-none 1 target.example
+  fr13_hosts target.example
+  ip -n vpsns-standin -6 addr del "$GUEST6_EXTRA/64" dev eth0
+  standin strict --listen6 "$STANDIN6" --udp-port "$UDP_ECHO_PORT" --host "$openai" --host "$anthropic"
+  expect_fails vt80-ipv6-none tls.handshake
+  expect_text vt80-ipv6-none "$GUEST6_EXTRA FAIL：5 次只提供 X25519 的 TLS 握手全部失败"
+  expect_addr vt80-ipv6-none "$STANDIN" PASS "${TC_ADDR_GATES[@]}"
+  record_ok FAIL ipv6-none
 }
 
 # ---------------------------------------------------------------------------
