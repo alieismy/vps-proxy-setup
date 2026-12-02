@@ -527,7 +527,7 @@ VPS_TR_WARNS=''
 VPS_TR_TIME=''
 target_record_check() {
   local file="$1" target="$2" attrs line key value id level when now
-  local pass=0 fail=0 warn=0 skip=0 v4=0
+  local pass=0 fail=0 warn=0 skip=0 v4_count=0
   local address_re='^(ipv4 [0-9.]+|ipv6 [0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*)( 未测：.+)?$'
   local -a addresses=()
   local -A rec=() items=() seen=()
@@ -602,9 +602,9 @@ target_record_check() {
       return 0
     fi
     seen[$line]=1
-    [[ "$value" != ipv4\ * ]] || v4=$((v4 + 1))
+    [[ "$value" != ipv4\ * ]] || v4_count=$((v4_count + 1))
   done
-  if [ "$v4" -eq 0 ]; then
+  if [ "$v4_count" -eq 0 ]; then
     VPS_TR_REASON='结果文件中没有 IPv4 地址'
     return 0
   fi
