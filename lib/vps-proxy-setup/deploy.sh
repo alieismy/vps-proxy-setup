@@ -580,7 +580,7 @@ inbound_add() {
 # so far, and nothing is undone (FR-12, VT-18).
 deploy_write() {
   local target="${VPS_IN[target]}" sub_host="${VPS_IN[sub_host]}" ipv6="${VPS_IN[ipv6_ai_egress]}"
-  local rc=0 sid email n
+  local rc=0 sid email n rules
 
   # Reads first; after step 5 /xray/ reads without writing (14).
   if ! api_read POST setting/all 'type == "object"'; then
@@ -631,11 +631,17 @@ deploy_write() {
 
   # Subscription settings: setting/update replaces every setting, so the
   # whole view goes back with only these keys changed (15.1, solution design
-  # 7.5). subClashRules waits for the rule text (DO-9) and keeps its default.
-  jq --arg dom "$sub_host" --argjson view "$VPS_VIEW_KEYS" '.obj | delpaths([$view[] | [.]])
+  # 7.5). subClashRules is the published rule text, byte for byte (DO-9).
+  rules="$VPS_SHARE_DIR/$VPS_RULES_FILE_NAME"
+  if [ ! -f "$rules" ] || [ ! -r "$rules" ]; then
+    report FAIL write.settings "读不到规则文本 $rules"
+    write_stop '规则文本缺失，订阅设置未写入'
+  fi
+  jq --arg dom "$sub_host" --argjson view "$VPS_VIEW_KEYS" --rawfile rules "$rules" '.obj | delpaths([$view[] | [.]])
     | .subEnable = true | .subListen = "127.0.0.1" | .subPort = '"$VPS_PORT_SUB"' | .subDomain = $dom
     | .subCertFile = "" | .subKeyFile = "" | .subClashEnable = true | .subClashEnableRouting = true
     | .subJsonEnable = false | .subInfoNodeEnable = false | .subUpdates = 12 | .remarkTemplate = "{{INBOUND}}"
+    | .subClashRules = $rules
     | .subURI = ("https://" + $dom + .subPath) | .subClashURI = ("https://" + $dom + .subClashPath)' \
     -- "$VPS_TMP/settings-read.json" >"$VPS_TMP/settings-write.json"
   api_write POST setting/update "$VPS_TMP/settings-write.json" application/json 'true' || rc=$?

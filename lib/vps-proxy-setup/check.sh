@@ -201,7 +201,7 @@ $snap.template as $t |
    | if $b == [true, true] then v("PASS"; "Clash 订阅及其路由规则已启用")
      else v("FAIL"; "subClashEnable 或 subClashEnableRouting 不为真") end),
 "sub.rules":
-  (if $rules_hex == null then v("SKIP"; "还没有规则文本（M2）")
+  (if $rules_hex == null then v("FAIL"; "读不到随工具发布的规则文本")
    elif ($snap.rules_hex // "") == $rules_hex then v("PASS"; "subClashRules 与发布的规则文本逐字节相同")
    else v("FAIL"; "subClashRules 与发布的规则文本不同") end),
 "sub.json": flag("subJsonEnable"; false; "JSON 订阅未启用"),

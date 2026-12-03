@@ -41,9 +41,11 @@ assets=(
   target.sh
   deploy.sh
 )
-# Data files for /usr/local/share/vps-proxy-setup; the rules text comes in M2
-# and the cloudflared unit in M3.
-data_assets=()
+# Data files for /usr/local/share/vps-proxy-setup; the cloudflared unit comes
+# in M3.
+data_assets=(
+  clash-rules.yaml
+)
 
 source_dir=''
 temp_dir=''
