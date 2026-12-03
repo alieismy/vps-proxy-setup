@@ -882,14 +882,16 @@ def m2_fr13(ctx, main):
 
 
 def m2_users(ctx, main):
-    """VT-35 to VT-38 (detailed design 9.12): the guest judges each case. The
-    three changes are to three different users, one after another."""
+    """VT-35 to VT-38 (detailed design 9.12) and VT-40 to VT-42 (9.13): the
+    guest judges each case. The three changes are to three different users,
+    one after another."""
     with Guest(ctx, 'users', ctx.overlay(main, 'users.qcow2')) as guest:
         guest.phase('network', required=True)
         guest.phase('m2-prep', required=True, script='m2.sh')
         guest.phase('users-deploy', required=True, script='m2.sh')
         guest.phase('vt35', script='m2.sh')
         open_443(ctx, guest)
+        guest.phase('sub-client', script='m2.sh')
         guest.phase('users-prep', required=True, script='m2.sh')
         for name in ('vt36', 'vt37', 'vt38'):
             guest.phase(name, script='m2.sh')

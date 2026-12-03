@@ -1293,8 +1293,9 @@ sub_get() {
   [ "$SUB_HTTP" = 200 ] || driver_fail "$2 of $1: HTTP $SUB_HTTP"
 }
 
-# sub_fetch URL OUT: the subscription at URL, an address in the form of the
-# handoff, as sub_get fetches it, whatever the status. Sets SUB_HTTP.
+# sub_fetch URL OUT [HEADERS]: the subscription at URL, an address in the form
+# of the handoff, as sub_get fetches it, whatever the status; the response
+# headers go to HEADERS if given. Sets SUB_HTTP.
 SUB_HTTP=000
 sub_fetch() {
   [[ "$1" =~ ^https://([a-z0-9.-]+)(/[A-Za-z0-9/_-]+)$ ]] || driver_fail 'a subscription address is not in the expected form'
@@ -1302,7 +1303,8 @@ sub_fetch() {
   SUB_HTTP="$({
     printf 'url = "http://127.0.0.1:%s%s"\n' "$SUB_PORT" "${BASH_REMATCH[2]}"
     printf 'header = "Host: %s"\n' "${BASH_REMATCH[1]}"
-  } | curl -q --silent --noproxy '*' --proto '=http' --max-time 30 -o "$2" -w '%{http_code}' -K -)" || SUB_HTTP=000
+  } | curl -q --silent --noproxy '*' --proto '=http' --max-time 30 -o "$2" ${3:+-D "$3"} -w '%{http_code}' -K -)" ||
+    SUB_HTTP=000
 }
 
 # mihomo_up NAME PORT [drop-mlkem | hosts JSON]: Mihomo in the client namespace
@@ -1527,13 +1529,7 @@ sni_prep() {
     'deviation: UFW allows 443/tcp, added with vps-hardening ports (verification plan 3.3)' \
     'deviation: Mihomo runs in global mode with only the proxy of the subscription (verification plan 3.6)' \
     >"$phase_dir/deviations.txt"
-  fixture_check
-  install -d -m 0755 "${MIHOMO%/*}"
-  gunzip -c "$MIHOMO_GZ" >"$MIHOMO.tmp"
-  chmod 0755 "$MIHOMO.tmp"
-  mv -f "$MIHOMO.tmp" "$MIHOMO"
-  "$MIHOMO" -v >"$phase_dir/mihomo-version.txt"
-  python3 -c 'import yaml' || fail 'python3-yaml is missing'
+  mihomo_install
   capture client-443 ip netns exec vpsns-client timeout 5 bash -c "exec 3<>/dev/tcp/$NODE_IP/443"
   expect_rc client-443 0
 }
@@ -2862,6 +2858,290 @@ phase_vt35() {
 phase_users_prep() {
   sni_prep "$STANDIN_RULE"
   : >"$PRIVATE/markers-users"
+}
+
+# mihomo_install: the test client from its checked fixture, and the YAML
+# module the drivers read its configuration with.
+mihomo_install() {
+  fixture_check
+  install -d -m 0755 "${MIHOMO%/*}"
+  gunzip -c "$MIHOMO_GZ" >"$MIHOMO.tmp"
+  chmod 0755 "$MIHOMO.tmp"
+  mv -f "$MIHOMO.tmp" "$MIHOMO"
+  "$MIHOMO" -v >"$phase_dir/mihomo-version.txt"
+  python3 -c 'import yaml' || fail 'python3-yaml is missing'
+}
+
+# ---------------------------------------------------------------------------
+# The subscription and the rule text on the client (VT-40 to VT-42, detailed
+# design 9.13), with alice's Mihomo subscription. Before users-prep, so before
+# the egress isolation: Mihomo loads the rule sets through the node from the
+# internet. The client namespace has no route beyond 192.0.2.0/24 and no
+# resolver, so whatever a rule sends DIRECT fails there without leaving it;
+# the AI test names point at the stand-in in /etc/hosts, so Xray's connection
+# for them ends in the blocked target of finalRules (verification plan 3.6).
+readonly VT42_PORT=7990
+readonly VT42_LISTS=(geosite/private geosite/openai geosite/anthropic geosite/apple-cn geosite/microsoft@cn
+  geosite/geolocation-!cn geosite/cn geoip/cn)
+readonly VT42_MARK='# vps-vt42'
+phase_sub_client() {
+  local dir="$PRIVATE/mihomo-vt42" url path id code list i n
+  local -A name=()
+  collect_markers
+  mihomo_install
+  rm -rf "$dir"
+  install -d -m 0700 "$dir" "$dir/lists"
+  url="$(jq -r '.users[] | select(.email == "alice") | .mihomoUrl' "$HANDOFF")"
+  [[ "$url" =~ ^https://[^/]+(/.+)/([^/]+)$ ]] || driver_fail "alice's Mihomo address is not in the expected form"
+  path="${BASH_REMATCH[1]}" id="${BASH_REMATCH[2]}"
+
+  # VT-40: the YAML, its proxy and rules, the header; and Mihomo parses it.
+  sub_fetch "$url" "$dir/subscription.yaml" "$PRIVATE/vt40-headers.txt"
+  [ "$SUB_HTTP" = 200 ] || fail "VT-40: alice's Mihomo subscription gave HTTP $SUB_HTTP"
+  vt40_judge "$dir/subscription.yaml" "$PRIVATE/vt40-headers.txt"
+  capture vt40-parse ip netns exec vpsns-client timeout 60 "$MIHOMO" -t -d "$dir" -f "$dir/subscription.yaml"
+  expect_rc vt40-parse 0
+
+  # VT-41: another Host, and a subscription ID that does not exist.
+  sub_fetch "https://other.example$path/$id" "$PRIVATE/vt41-host.body"
+  printf 'other Host: HTTP %s\n' "$SUB_HTTP" >"$phase_dir/vt41.txt"
+  [ "$SUB_HTTP" = 403 ] || fail "VT-41: another Host gave HTTP $SUB_HTTP"
+  sub_fetch "https://sub.proxy.example$path/$(openssl rand -hex 8)" "$PRIVATE/vt41-id.body"
+  printf 'unknown subscription ID: HTTP %s\n' "$SUB_HTTP" >>"$phase_dir/vt41.txt"
+  vt41_judge "$PRIVATE/vt41-id.body"
+
+  # VT-42: the subscription as it is, in rule mode.
+  python3 - "$dir" "$VT42_PORT" <<'PY' || driver_fail 'VT-42: no configuration from the subscription'
+import os, sys
+import yaml
+
+d, port = sys.argv[1], int(sys.argv[2])
+with open(os.path.join(d, 'subscription.yaml'), encoding='utf-8') as f:
+    conf = yaml.safe_load(f)
+conf.update({'mixed-port': port, 'allow-lan': False, 'mode': 'rule', 'log-level': 'info', 'ipv6': False,
+             'external-controller': f'127.0.0.1:{port + 2000}', 'profile': {'store-selected': False}})
+fd = os.open(os.path.join(d, 'config.yaml'), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, 'w', encoding='utf-8') as f:
+    yaml.safe_dump(conf, f, allow_unicode=True, sort_keys=False)
+PY
+  systemctl stop vps-mihomo-vt42 2>/dev/null || true
+  systemctl reset-failed vps-mihomo-vt42 2>/dev/null || true
+  systemd-run --quiet --unit vps-mihomo-vt42 -- ip netns exec vpsns-client "$MIHOMO" -d "$dir"
+  # The rule sets come through the node at start; each must hold rules.
+  for i in $(seq 120); do
+    n="$(ip netns exec vpsns-client curl -q -s --max-time 5 "http://127.0.0.1:$((VT42_PORT + 2000))/providers/rules" |
+      jq '[.providers[] | select(.vehicleType == "HTTP" and .ruleCount > 0)] | length' 2>/dev/null)" || n=0
+    [ "${n:-0}" -lt 9 ] || break
+    sleep 1
+  done
+  ip netns exec vpsns-client curl -q -s --max-time 5 "http://127.0.0.1:$((VT42_PORT + 2000))/providers/rules" |
+    jq -S '.providers | map_values({vehicleType, behavior, format, ruleCount})' >"$phase_dir/vt42-providers.json" || true
+  [ "${n:-0}" -ge 9 ] || fail "VT-42: $n of the 9 rule sets loaded through the node"
+  # The text form of the same sets, through the proxy from the same host: the
+  # foreign test address reached through the node, and the test names.
+  for list in "${VT42_LISTS[@]}"; do
+    code="$(ip netns exec vpsns-client curl -q -s --globoff --max-time 120 -x "http://127.0.0.1:$VT42_PORT" \
+      -o "$dir/lists/${list//\//-}.list" -w '%{http_code}' \
+      "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/$list.list")" || code=000
+    printf '%s HTTP %s\n' "$list" "$code" >>"$phase_dir/vt42-lists.txt"
+    [ "$code" = 200 ] || fail "VT-42: the list $list through the proxy gave HTTP $code"
+  done
+  while read -r i n; do
+    name[$i]="$n"
+  done < <(vt42_names "$dir/lists")
+  [ -n "${name[cn]-}" ] && [ -n "${name[cnip]-}" ] && [ -n "${name[openai]-}" ] && [ -n "${name[anthropic]-}" ] ||
+    driver_fail 'VT-42: no test names from the lists'
+  printf '%s %s %s %s\n' "$STANDIN" "${name[openai]}" "${name[anthropic]}" "$VT42_MARK" >>/etc/hosts
+  vt42_tcp "http://10.255.255.1/"
+  vt42_tcp "http://${name[cn]}/"
+  vt42_tcp "http://${name[cnip]}/"
+  vt42_tcp "https://${name[openai]}/"
+  vt42_tcp "https://${name[anthropic]}/"
+  for i in openai anthropic; do
+    ip netns exec vpsns-client python3 "$BUNDLE/tests/guest/udpsend.py" --proxy "127.0.0.1:$VT42_PORT" \
+      --host "${name[$i]}" --port 443 --count 1 >>"$phase_dir/vt42-udp.txt" 2>&1 || true
+  done
+  sleep 2
+  sed -i "/ $VT42_MARK\$/d" /etc/hosts
+  systemctl stop vps-mihomo-vt42 2>/dev/null || true
+  mihomo_log vt42
+  vt42_judge "$phase_dir/mihomo-vt42.log" "${name[cn]}" "${name[cnip]}" "${name[openai]}" "${name[anthropic]}"
+  scan_markers
+}
+
+# vt42_tcp URL: one request through the VT-42 client; it may fail.
+vt42_tcp() {
+  ip netns exec vpsns-client curl -q -s --globoff --max-time 10 -x "http://127.0.0.1:$VT42_PORT" -o /dev/null "$1" ||
+    true
+}
+
+# vt40_judge SUBSCRIPTION HEADERS: VT-40 on alice's Mihomo subscription; only
+# judgments are archived.
+vt40_judge() {
+  local state uri
+  state="$(vps_fn xui_db_state)" || fail 'VT-40: database not readable'
+  uri="$(vps_fn xui_db_uri "$state")" || fail 'VT-40: database not readable'
+  python3 - "$1" "$2" "$BUNDLE/share/vps-proxy-setup/clash-rules.yaml" "$uri" "$NODE_IP" \
+    >"$phase_dir/vt40.txt" <<'PY' || { cat "$phase_dir/vt40.txt"; fail 'VT-40 checks failed'; }
+import sqlite3, sys
+import yaml
+
+sub, headers, rules, uri, node = sys.argv[1:6]
+lines, fails = [], []
+
+
+def check(ok, what):
+    lines.append(('PASS ' if ok else 'FAIL ') + what)
+    if not ok:
+        fails.append(what)
+
+
+with open(sub, encoding='utf-8') as f:
+    text = f.read()
+doc = yaml.safe_load(text)
+with open(rules, encoding='utf-8') as f:
+    repo = yaml.safe_load(f)
+con = sqlite3.connect(uri, uri=True, timeout=5)
+uuids = dict(con.execute('SELECT email, uuid FROM clients').fetchall())
+con.close()
+doc = doc if isinstance(doc, dict) else {}
+proxies = doc.get('proxies') if isinstance(doc.get('proxies'), list) else []
+p = proxies[0] if len(proxies) == 1 and isinstance(proxies[0], dict) else {}
+check(len(proxies) == 1, 'one proxy')
+check(p.get('type') == 'vless' and p.get('uuid') == uuids.get('alice') and p.get('server') == node
+      and p.get('port') == 443, "the proxy is alice's VLESS node on the node address, port 443")
+check(len(uuids) > 1 and not any(u and u in text for e, u in uuids.items() if e != 'alice'), "no other user's UUID")
+check((p.get('reality-opts') or {}).get('support-x25519mlkem768') is True, 'REALITY with support-x25519mlkem768: true')
+check(not any(isinstance(x, dict) and x.get('server') == '127.0.0.1' and x.get('port') == 1080 for x in proxies),
+      'no placeholder proxy at 127.0.0.1:1080')
+check(doc.get('rule-providers') == repo['rule-providers'] and doc.get('rules') == repo['rules'],
+      'the rule sets and rules of the rule text')
+check([g.get('name') for g in doc.get('proxy-groups') or [] if isinstance(g, dict)] == ['PROXY'],
+      "3X-UI's one group, PROXY")
+with open(headers, encoding='latin-1') as f:
+    names = [line.split(':', 1)[0].strip().lower() for line in f if ':' in line]
+check('subscription-userinfo' in names, 'a Subscription-Userinfo header')
+print(''.join(line + '\n' for line in lines), end='')
+sys.exit(1 if fails else 0)
+PY
+}
+
+# vt41_judge BODY: the answer for an unknown subscription ID has no proxy and
+# none of the users' UUIDs.
+vt41_judge() {
+  local state uri
+  state="$(vps_fn xui_db_state)" || fail 'VT-41: database not readable'
+  uri="$(vps_fn xui_db_uri "$state")" || fail 'VT-41: database not readable'
+  python3 - "$1" "$uri" >>"$phase_dir/vt41.txt" <<'PY' || fail 'VT-41: the unknown subscription ID returned a node'
+import sqlite3, sys
+import yaml
+
+body, uri = sys.argv[1:3]
+with open(body, 'rb') as f:
+    data = f.read()
+con = sqlite3.connect(uri, uri=True, timeout=5)
+uuids = [u for (u,) in con.execute('SELECT uuid FROM clients') if u]
+con.close()
+text = data.decode('utf-8', 'replace')
+try:
+    doc = yaml.safe_load(text)
+except yaml.YAMLError:
+    doc = None
+proxies = doc.get('proxies') if isinstance(doc, dict) and isinstance(doc.get('proxies'), list) else []
+ok = not proxies and not any(u in text for u in uuids)
+print(('PASS' if ok else 'FAIL') + f' unknown subscription ID: {len(proxies)} proxies, no UUID of a user: {not any(u in text for u in uuids)}')
+sys.exit(0 if ok else 1)
+PY
+}
+
+# vt42_names DIR: "key name" lines from the lists of DIR: a cn domain that no
+# earlier rule set covers, an address of the first cn IPv4 block, and one name
+# from each AI set that the private set does not cover.
+vt42_names() {
+  python3 - "$1" <<'PY'
+import ipaddress, os, re, sys
+
+d = sys.argv[1]
+
+
+def load(name):
+    full, suffix = [], set()
+    with open(os.path.join(d, name + '.list'), encoding='utf-8') as f:
+        for line in f:
+            line = line.strip().lower()
+            if not line or line.startswith('#'):
+                continue
+            if line.startswith('+.'):
+                suffix.add(line[2:])
+                full.append(line[2:])
+            else:
+                full.append(line)
+    return full, suffix
+
+
+def covered(host, sets):
+    full, suffix = sets
+    parts = host.split('.')
+    return host in full or any('.'.join(parts[i:]) in suffix for i in range(len(parts)))
+
+
+sets = {n: load(n) for n in ('geosite-private', 'geosite-openai', 'geosite-anthropic', 'geosite-apple-cn',
+                             'geosite-microsoft@cn', 'geosite-geolocation-!cn', 'geosite-cn')}
+earlier = [sets[n] for n in ('geosite-private', 'geosite-openai', 'geosite-anthropic', 'geosite-apple-cn',
+                             'geosite-microsoft@cn', 'geosite-geolocation-!cn')]
+plain = re.compile(r'^[a-z0-9-]+(\.[a-z0-9-]+)+$')
+for host in sorted(set(sets['geosite-cn'][0])):
+    if plain.match(host) and not any(covered(host, s) for s in earlier):
+        print('cn', host)
+        break
+with open(os.path.join(d, 'geoip-cn.list'), encoding='utf-8') as f:
+    nets = sorted(ipaddress.ip_network(x.strip()) for x in f if x.strip() and ':' not in x)
+if nets:
+    print('cnip', nets[0].network_address + 1)
+for key in ('openai', 'anthropic'):
+    for host in sorted(set(sets['geosite-' + key][0])):
+        if plain.match(host) and not covered(host, sets['geosite-private']):
+            print(key, host)
+            break
+PY
+}
+
+# vt42_judge LOG CN CNIP OPENAI ANTHROPIC: the rule Mihomo names for each
+# request, from its own log line, whether the connection then succeeded or not.
+vt42_judge() {
+  python3 - "$@" >"$phase_dir/vt42.txt" <<'PY' || { cat "$phase_dir/vt42.txt"; fail 'VT-42 checks failed'; }
+import re, sys
+
+log, cn, cnip, openai, anthropic = sys.argv[1:6]
+with open(log, encoding='utf-8', errors='replace') as f:
+    text = f.read()
+cases = [
+    ('a private address', 'TCP', '10.255.255.1:80', 'RuleSet', 'private-ip', 'DIRECT'),
+    ('the cn test domain', 'TCP', f'{cn}:80', 'RuleSet', 'cn-domain', 'DIRECT'),
+    ('the cn test address', 'TCP', f'{cnip}:80', 'RuleSet', 'cn-ip', 'DIRECT'),
+    ('the foreign test address', 'TCP', 'raw.githubusercontent.com:443', 'RuleSet', 'non-cn-domain', 'PROXY'),
+    ('the openai test domain, TCP 443', 'TCP', f'{openai}:443', 'RuleSet', 'non-cn-domain', 'PROXY'),
+    ('the anthropic test domain, TCP 443', 'TCP', f'{anthropic}:443', 'RuleSet', 'non-cn-domain', 'PROXY'),
+    ('the openai test domain, UDP 443', 'UDP', f'{openai}:443', 'AND',
+     '((NETWORK,UDP),(DST-PORT,443),(RULE-SET,openai))', 'REJECT'),
+    ('the anthropic test domain, UDP 443', 'UDP', f'{anthropic}:443', 'AND',
+     '((NETWORK,UDP),(DST-PORT,443),(RULE-SET,anthropic))', 'REJECT'),
+]
+fails = 0
+for what, net, dest, kind, payload, target in cases:
+    e = re.escape
+    ok_line = rf'\[{net}\] \S+ --> {e(dest)} match {e(kind)}\({e(payload)}\) using {e(target)}\b'
+    err_line = rf'\[{net}\] dial {e(target)} \(match {e(kind)}/{e(payload)}\) \S+ --> {e(dest)} error'
+    hits = [line for line in text.splitlines() if re.search(ok_line, line) or re.search(err_line, line)]
+    # Lines without a rule (the rule sets' own downloads, INNER) do not count.
+    others = [line for line in text.splitlines()
+              if f'[{net}] ' in line and f'--> {dest} ' in line and 'match ' in line and line not in hits]
+    ok = bool(hits) and not others
+    fails += not ok
+    print(('PASS ' if ok else 'FAIL ') + f'{what}: {kind}({payload}) using {target}'
+          + ('' if ok else f' ({len(hits)} matching lines, {len(others)} other lines)'))
+sys.exit(1 if fails else 0)
+PY
 }
 
 # users_markers: the leak markers of now, together with all those collected
