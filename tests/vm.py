@@ -118,11 +118,11 @@ BASELINE = {
     'PASS': 'root platform deps xui.version xui.files xui.unit xui.env xui.service xui.ipl xui.db panel.listen '
             'clients.limit-ip sub.enable sub.cert sub.paths sub.json sub.info-node sub.updates '
             'listen.api listen.metrics secrets.handoff absent.acme absent.cf-credentials hardening.verify',
-    'FAIL': 'inbounds.set sub.listen sub.domain sub.uri sub.clash sub.remark routing.rules routing.outbounds '
+    'FAIL': 'inbounds.set sub.listen sub.domain sub.uri sub.clash sub.rules sub.remark routing.rules routing.outbounds '
             'listen.reality listen.sub secrets.install-result record.consistent cfd.files cfd.unit cfd.service '
             'cfd.autoupdate cfd.token cfd.metrics cfd.ready cfd.routes',
     'SKIP': 'reality.settings reality.share reality.hosts routing.ai-ipv6 '
-            'ipv6.egress clients.count clients.flow sub.rules state.perms',
+            'ipv6.egress clients.count clients.flow state.perms',
     'WARN': 'secrets.api-tokens',
 }
 # VT-71: injection -> the items that go from PASS to FAIL (detailed design
@@ -152,11 +152,11 @@ M2_BASELINE = {
     'PASS': 'root platform deps xui.version xui.files xui.unit xui.env xui.service xui.ipl xui.db panel.listen '
             'inbounds.set reality.settings reality.share reality.hosts routing.rules '
             'routing.outbounds clients.flow clients.limit-ip sub.enable sub.listen sub.cert sub.domain sub.uri '
-            'sub.paths sub.clash sub.json sub.info-node sub.updates sub.remark listen.reality '
+            'sub.paths sub.clash sub.rules sub.json sub.info-node sub.updates sub.remark listen.reality '
             'listen.sub listen.api listen.metrics secrets.install-result secrets.api-tokens absent.acme '
             'absent.cf-credentials state.perms record.consistent hardening.verify',
     'FAIL': 'cfd.files cfd.unit cfd.service cfd.autoupdate cfd.token cfd.metrics cfd.ready cfd.routes',
-    'SKIP': 'routing.ai-ipv6 ipv6.egress sub.rules',
+    'SKIP': 'routing.ai-ipv6 ipv6.egress',
     'WARN': 'secrets.handoff',
     'INFO': 'clients.count',
 }
@@ -183,6 +183,7 @@ M2_INJECTIONS = {
     'sub-uri': {'sub.uri'},
     'sub-clash': {'sub.clash'},
     'sub-remark': {'sub.remark'},
+    'sub-rules': {'sub.rules'},
     'api-token': {'secrets.api-tokens': 'WARN'},
     'install-result': {'secrets.install-result'},
     'state-perms': {'state.perms'},
@@ -533,7 +534,7 @@ class Context:
         """The tool, its installer, the guest tests and the verified fixture installers."""
         path = self.work / 'bundle.tar'
         files = sorted([ROOT / 'install.sh'] + [
-            p for d in ('bin', 'lib', 'tests/guest') for p in (ROOT / d).rglob('*')
+            p for d in ('bin', 'lib', 'share', 'tests/guest') for p in (ROOT / d).rglob('*')
             if p.is_file() and '__pycache__' not in p.parts])
         pinned = dict(FIXTURES, **SUITE_FIXTURES.get(self.suite, {}))
         fixtures = {}

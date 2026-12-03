@@ -569,7 +569,7 @@ phase_installer() {
   rm -rf "$rel" "$tampered"
   install -d -m 0755 "$rel"
   install -m 0644 "$BUNDLE/bin/vps-proxy-setup" "$rel/vps-proxy-setup"
-  for file in "$LIB"/*.sh; do
+  for file in "$LIB"/*.sh "$BUNDLE"/share/vps-proxy-setup/*; do
     install -m 0644 "$file" "$rel/"
   done
   (cd "$rel" && sha256sum -- * >"$PRIVATE/SHA256SUMS") && mv "$PRIVATE/SHA256SUMS" "$rel/SHA256SUMS"
@@ -596,6 +596,9 @@ phase_installer() {
   [ "$(stat -c '%U:%G %a' /usr/local/lib/vps-proxy-setup)" = 'root:root 755' ] || fail 'module directory owner or mode'
   [ "$(stat -c '%U:%G %a' /usr/local/share/vps-proxy-setup)" = 'root:root 755' ] || fail 'data directory owner or mode'
   [ -z "$(find /usr/local/lib/vps-proxy-setup -type f ! -perm 0644)" ] || fail 'a module is not 0644'
+  cmp -s "$BUNDLE/share/vps-proxy-setup/clash-rules.yaml" /usr/local/share/vps-proxy-setup/clash-rules.yaml &&
+    [ "$(stat -c '%U:%G %a' /usr/local/share/vps-proxy-setup/clash-rules.yaml)" = 'root:root 644' ] ||
+    fail 'the rule text is not installed as a root file with mode 0644'
   installed_files >"$phase_dir/installed.txt"
 
   capture again bash "$bound" --source-dir "$rel"

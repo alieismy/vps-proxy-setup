@@ -129,7 +129,8 @@ def pairs(path):
 
 con = sqlite3.connect(uri, uri=True, timeout=5)
 check(con.execute('SELECT count(*) FROM api_tokens').fetchone()[0] == 0, 'database: no API token left')
-paths = dict(con.execute("SELECT key, value FROM settings WHERE key IN ('subPath', 'subClashPath')").fetchall())
+paths = dict(con.execute("SELECT key, value FROM settings WHERE key IN "
+                         "('subPath', 'subClashPath', 'subURI', 'subClashURI')").fetchall())
 clients = con.execute('SELECT email, sub_id FROM clients ORDER BY id').fetchall()
 con.close()
 
@@ -152,6 +153,9 @@ check(p.get('webBasePath') == '/' + res.get('XUI_WEB_BASE_PATH', '').strip('/') 
 want = [{'email': e, 'subscriptionUrl': url('subPath', s), 'mihomoUrl': url('subClashPath', s)} for e, s in clients]
 check([e for e, _ in clients] == users and h.get('users') == want,
       "handoff: each user's two addresses under https://<sub_host>/ with the kept paths")
+check(all(u.get('subscriptionUrl') == paths.get('subURI', '-') + s and u.get('mihomoUrl') == paths.get('subClashURI', '-') + s
+          for u, (_, s) in zip(h.get('users') or [], clients)) and len(h.get('users') or []) == len(clients),
+      "handoff: each address is subURI or subClashURI followed by the user's subId (VT-43)")
 
 check(root_0600(conf), 'deploy.conf: a root file with mode 0600')
 rec = pairs(conf)
@@ -278,10 +282,13 @@ vt16_db() {
   local name="$1" state uri
   state="$(vps_fn xui_db_state)" || fail "$name: database not readable"
   uri="$(vps_fn xui_db_uri "$state")" || fail "$name: database not readable"
-  python3 - "$uri" "$phase_dir/$name-vt16-db.txt" "$phase_dir/$name-sid-digest.txt" "$2" "${3-alice,bob}" <<'PY'
+  python3 - "$uri" "$phase_dir/$name-vt16-db.txt" "$phase_dir/$name-sid-digest.txt" "$2" "${3-alice,bob}" \
+    "$BUNDLE/share/vps-proxy-setup/clash-rules.yaml" <<'PY'
 import hashlib, json, re, sqlite3, sys
 
 uri, out, sid_out, ipv6 = sys.argv[1:5]
+with open(sys.argv[6], 'rb') as fh:
+    rules_text = fh.read()
 target, sub_host, node_ip, users = 'target.example', 'sub.proxy.example', '192.0.2.1', sys.argv[5].split(',')
 uuid_re = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 lines, fails = [], []
@@ -398,6 +405,8 @@ check(re.fullmatch('/[a-z0-9]{16}/', sp) is not None and re.fullmatch('/[a-z0-9]
       'settings: the random subscription paths are kept')
 check(one('subURI') == 'https://' + sub_host + sp and one('subClashURI') == 'https://' + sub_host + cp,
       'settings: subURI and subClashURI hold the paths')
+check(one('subClashRules') is not None and one('subClashRules').encode('utf-8') == rules_text,
+      "settings: subClashRules is the repository's rule text byte for byte (VT-44)")
 con.close()
 with open(out, 'w') as fh:
     fh.write(''.join(line + '\n' for line in lines))
@@ -1202,6 +1211,7 @@ phase_vt71() {
     sub-uri) panel_setting '.subURI = "https://other.proxy.example" + .subPath' ;;
     sub-clash) panel_setting '.subClashEnableRouting = false' ;;
     sub-remark) panel_setting '.remarkTemplate = "{{INBOUND}}-{{EMAIL}}"' ;;
+    sub-rules) panel_setting '.subClashRules += "# vt71\n"' ;;
     api-token)
       printf '{"name":"vt71","scope":"monitor"}\n' >"$PRIVATE/vt71-token.json"
       panel_api POST setting/apiTokens/create "$PRIVATE/vt71-token.json"
