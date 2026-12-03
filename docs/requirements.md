@@ -803,5 +803,5 @@ Hysteria2、XHTTP、NaiveProxy、CDN 业务中转、第二常驻节点和自建 
 | U41、D55 | 本文的状态和下游；详细设计第 8、13、14、16.1 节；`deploy` 第 2 步 |
 | U42、D56 | 本文的状态，D40 的注；详细设计第 4.2、9.1、11、12 节；`tests/privacy-local.sh` |
 | U43、D57 | 本文的状态；详细设计第 9.1 节；`tests/privacy-local.sh` |
-| U44、D58 | 本文的状态；详细设计第 4.2、4.5、9.1、9.5、9.6、12、14 节；`share/vps-proxy-setup/clash-rules.yaml`、`install.sh`、`lib/vps-proxy-setup/deploy.sh`、`lib/vps-proxy-setup/check.sh` |
+| U44、D58 | 本文的状态；详细设计第 4.2、4.5、9.1、9.5、9.6、9.13、10、12、14 节；`share/vps-proxy-setup/clash-rules.yaml`、`install.sh`、`lib/vps-proxy-setup/deploy.sh`、`lib/vps-proxy-setup/check.sh` |
 | vps-hardening 需求第 7.2 节 | 第 2.2 节继承的约定，FR-01，FR-05，FR-06 |
