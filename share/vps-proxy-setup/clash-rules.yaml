@@ -1,0 +1,75 @@
+rule-providers:
+  private-domain:
+    type: http
+    behavior: domain
+    format: mrs
+    proxy: PROXY
+    interval: 86400
+    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/private.mrs
+  openai:
+    type: http
+    behavior: domain
+    format: mrs
+    proxy: PROXY
+    interval: 86400
+    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/openai.mrs
+  anthropic:
+    type: http
+    behavior: domain
+    format: mrs
+    proxy: PROXY
+    interval: 86400
+    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/anthropic.mrs
+  apple-cn:
+    type: http
+    behavior: domain
+    format: mrs
+    proxy: PROXY
+    interval: 86400
+    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/apple-cn.mrs
+  microsoft-cn:
+    type: http
+    behavior: domain
+    format: mrs
+    proxy: PROXY
+    interval: 86400
+    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/microsoft@cn.mrs
+  non-cn-domain:
+    type: http
+    behavior: domain
+    format: mrs
+    proxy: PROXY
+    interval: 86400
+    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/geolocation-!cn.mrs
+  cn-domain:
+    type: http
+    behavior: domain
+    format: mrs
+    proxy: PROXY
+    interval: 86400
+    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs
+  private-ip:
+    type: http
+    behavior: ipcidr
+    format: mrs
+    proxy: PROXY
+    interval: 86400
+    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/private.mrs
+  cn-ip:
+    type: http
+    behavior: ipcidr
+    format: mrs
+    proxy: PROXY
+    interval: 86400
+    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.mrs
+rules:
+  - RULE-SET,private-domain,DIRECT
+  - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,openai)),REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,anthropic)),REJECT
+  - RULE-SET,apple-cn,DIRECT
+  - RULE-SET,microsoft-cn,DIRECT
+  - RULE-SET,non-cn-domain,PROXY
+  - RULE-SET,cn-domain,DIRECT
+  - RULE-SET,private-ip,DIRECT,no-resolve
+  - RULE-SET,cn-ip,DIRECT,no-resolve
+  - MATCH,PROXY

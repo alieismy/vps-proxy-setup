@@ -31,6 +31,31 @@ if [ "${#python_files[@]}" -gt 0 ]; then
 fi
 printf '[+] Python syntax: %d files\n' "${#python_files[@]}"
 
+# VT-96: the rule text parses as YAML. 3X-UI copies every key of it except
+# rules over the generated configuration, so only rule-providers and rules may
+# be there, and every RULE-SET a rule names must be defined (detailed design
+# 9.1, 14).
+python3 - share/vps-proxy-setup/clash-rules.yaml <<'PY' || fail 'VT-96: the rule text'
+import re, sys
+try:
+    import yaml
+except ImportError:
+    sys.exit('PyYAML is not installed')
+with open(sys.argv[1], encoding='utf-8') as fh:
+    doc = yaml.safe_load(fh)
+if not isinstance(doc, dict) or set(doc) != {'rule-providers', 'rules'}:
+    sys.exit('top-level keys must be rule-providers and rules')
+providers, rules = doc['rule-providers'], doc['rules']
+if not isinstance(providers, dict) or not isinstance(rules, list) or not all(isinstance(r, str) for r in rules):
+    sys.exit('rule-providers must be a mapping and rules a list of strings')
+used = set(re.findall(r'RULE-SET,([^,()]+)', '\n'.join(rules)))
+if used - set(providers):
+    sys.exit('undefined rule sets: ' + ' '.join(sorted(used - set(providers))))
+if not rules or rules[-1] != 'MATCH,PROXY':
+    sys.exit('the last rule must be MATCH,PROXY')
+PY
+printf '[+] rule text (VT-96)\n'
+
 # The command sources every module, and the installer installs exactly the
 # command, those modules and the data files, at the command's version
 # (detailed design 2.9).

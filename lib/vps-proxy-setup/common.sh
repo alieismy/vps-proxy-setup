@@ -18,14 +18,12 @@ readonly VPS_LOCK_FILE=/run/vps-proxy-setup.lock
 
 # Fixed ports (detailed design 2.8).
 readonly VPS_PORT_REALITY=443
-readonly VPS_PORT_FORWARDER=20443
 readonly VPS_PORT_SUB=2096
 readonly VPS_PORT_CFD_METRICS=20241
 readonly VPS_PORT_XUI_API=62789
 readonly VPS_PORT_XRAY_METRICS=11111
 # Loopback ports the tool uses; the panel port comes from vps-hardening.
-readonly VPS_LOOPBACK_PORTS=("$VPS_PORT_FORWARDER" "$VPS_PORT_SUB" "$VPS_PORT_CFD_METRICS" \
-  "$VPS_PORT_XUI_API" "$VPS_PORT_XRAY_METRICS")
+readonly VPS_LOOPBACK_PORTS=("$VPS_PORT_SUB" "$VPS_PORT_CFD_METRICS" "$VPS_PORT_XUI_API" "$VPS_PORT_XRAY_METRICS")
 
 # 3X-UI locations (detailed design 4.1, 4.2).
 readonly VPS_XUI_DIR=/usr/local/x-ui
