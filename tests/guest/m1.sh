@@ -68,10 +68,12 @@ vps_fn() {
 }
 
 # deploy_fn FUNC ARGS...: FUNC in a subshell with every module of the tool
-# loaded, as bin/vps-proxy-setup loads them; the M2 drivers call the deploy
-# steps this way (detailed design 19).
+# loaded, as bin/vps-proxy-setup loads them, and its data directory in the
+# same relative place; the M2 drivers call the deploy steps this way
+# (detailed design 19).
 deploy_fn() {
   (
+    readonly VPS_SHARE_DIR="${LIB%/*/*}/share/vps-proxy-setup"
     . "$LIB/common.sh"
     . "$LIB/pins.sh"
     . "$LIB/platform.sh"
