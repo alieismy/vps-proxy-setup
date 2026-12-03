@@ -3056,7 +3056,9 @@ PY
 
 # vt42_names DIR: "key name" lines from the lists of DIR: a cn domain that no
 # earlier rule set covers, an address of the first cn IPv4 block, and one name
-# from each AI set that the private set does not cover.
+# from each AI set that the non-cn set also covers and the private set does
+# not, so that its TCP goes by non-cn-domain (an AI set also lists third-party
+# names outside it, run 47055949430).
 vt42_names() {
   python3 - "$1" <<'PY'
 import ipaddress, os, re, sys
@@ -3100,7 +3102,8 @@ if nets:
     print('cnip', nets[0].network_address + 1)
 for key in ('openai', 'anthropic'):
     for host in sorted(set(sets['geosite-' + key][0])):
-        if plain.match(host) and not covered(host, sets['geosite-private']):
+        if (plain.match(host) and covered(host, sets['geosite-geolocation-!cn'])
+                and not covered(host, sets['geosite-private'])):
             print(key, host)
             break
 PY
@@ -3122,10 +3125,12 @@ cases = [
     ('the foreign test address', 'TCP', 'raw.githubusercontent.com:443', 'RuleSet', 'non-cn-domain', 'PROXY'),
     ('the openai test domain, TCP 443', 'TCP', f'{openai}:443', 'RuleSet', 'non-cn-domain', 'PROXY'),
     ('the anthropic test domain, TCP 443', 'TCP', f'{anthropic}:443', 'RuleSet', 'non-cn-domain', 'PROXY'),
+    # Mihomo names a logic rule by its parsed sub-rules, not by the text of
+    # the rule (run 47055949430).
     ('the openai test domain, UDP 443', 'UDP', f'{openai}:443', 'AND',
-     '((NETWORK,UDP),(DST-PORT,443),(RULE-SET,openai))', 'REJECT'),
+     '((Network,udp) && (DstPort,443) && (RuleSet,openai))', 'REJECT'),
     ('the anthropic test domain, UDP 443', 'UDP', f'{anthropic}:443', 'AND',
-     '((NETWORK,UDP),(DST-PORT,443),(RULE-SET,anthropic))', 'REJECT'),
+     '((Network,udp) && (DstPort,443) && (RuleSet,anthropic))', 'REJECT'),
 ]
 fails = 0
 for what, net, dest, kind, payload, target in cases:
