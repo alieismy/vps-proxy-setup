@@ -2774,10 +2774,11 @@ phase_vt31_ipv6() {
 # On this overlay, unconnected UDP sockets on a wildcard address and an
 # ephemeral port open and close in the guest's namespace during the second
 # case; they are already in its first snapshot, before target-check starts
-# (runs 46849784961 and 46855114558), and their owner is not known.
-# target-check sends no UDP (the capture of VT-80 in m1-preflight). The
-# comparison allows such sockets in this phase only; a sampler keeps their
-# process names, and one held by target-check or a command it runs fails.
+# (runs 46849784961 and 46855114558). The sampler below found each held by
+# x-ui, the 3X-UI panel, for a few seconds (runs 46862827876 and
+# 46864895477). target-check sends no UDP (the capture of VT-80 in
+# m1-preflight). The comparison allows such sockets in this phase only; one
+# held by target-check or a command it runs fails.
 phase_vt80_ipv6() {
   local openai anthropic sampler
   openai="$(geo_pick site openai)"
