@@ -3635,14 +3635,17 @@ readonly PORTS_PCAP="$PRIVATE/ports.pcap"
 readonly PORTS_PROBE="$PRIVATE/ports-probe.json"
 readonly SUB_HOST=sub.proxy.example
 readonly CFD_METRICS_PORT=20241
+# LLMNR: the main configuration listens on it at every address, TCP and UDP
+# (run 48067478365, detailed design 9.14).
+readonly LLMNR_PORT=5355
 
 # ports-begin: the TCP and UDP listeners, UFW, the sshd jail, where the
 # stand-in's log ends, and a capture on the uplink of the SYNs and resets
 # between the guest and the runner, which runs on until phase vt60.
 phase_ports_begin() {
   local dev i
-  ss -Hltn >"$phase_dir/tcp-listeners.txt"
-  ss -Hlnu >"$phase_dir/udp-listeners.txt"
+  ss -Hltnp >"$phase_dir/tcp-listeners.txt"
+  ss -Hlnup >"$phase_dir/udp-listeners.txt"
   ufw status verbose >"$phase_dir/ufw.txt"
   fail2ban-client status sshd >"$phase_dir/sshd-jail.txt"
   stat -c %s "$EVIDENCE/standin/connections.jsonl" >"$PRIVATE/ports-standin-offset"
@@ -3694,7 +3697,7 @@ phase_vt60() {
 
   closed=(80 "$(state_value panel_port)" "$SUB_PORT"
     "$(jq -r '[.inbounds[] | select(.tag == "api") | .port] | if length == 1 then .[0] else "" end' "$XRAY_CONFIG")"
-    "$CFD_METRICS_PORT" "$(jq -r '.metrics.listen // "" | sub("^.*:"; "")' "$XRAY_CONFIG")")
+    "$CFD_METRICS_PORT" "$(jq -r '.metrics.listen // "" | sub("^.*:"; "")' "$XRAY_CONFIG")" "$LLMNR_PORT")
   for port in "${closed[@]}"; do
     [[ "$port" =~ ^[0-9]+$ ]] || driver_fail "a port to probe is not known (${closed[*]})"
   done

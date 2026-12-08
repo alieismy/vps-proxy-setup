@@ -81,10 +81,11 @@ CONFIRMED = '已确认'
 # VT-60 and VT-61 (detailed design 9.14): guest port -> the runner port on
 # loopback that QEMU forwards to it. 22 is the SSH forward; then 443, 80, the
 # panel port of the main configuration, the subscription port, the api
-# inbound, cloudflared's metrics and Xray's metrics. The guest checks the
-# list against the host's own ports and listeners.
+# inbound, cloudflared's metrics, Xray's metrics and LLMNR, which the main
+# configuration listens on at every address. The guest checks the list
+# against the host's own ports and listeners.
 PROBED = {22: SSH_PORT, 443: 40443, 80: 40080, 2053: 42053, 2096: 42096, 62789: 42789, 20241: 40241,
-          11111: 41111}
+          11111: 41111, 5355: 45355}
 # No SNI, the subscription host of the input file (write_input in
 # tests/guest/m1.sh), the target.
 PROBE_SNI = {'tls-none': None, 'tls-sub': 'sub.proxy.example', 'tls-target': 'target.example'}
