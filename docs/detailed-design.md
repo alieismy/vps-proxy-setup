@@ -948,12 +948,13 @@ M2 第 12 片加入，覆盖验证计划第 4.9 节，以及第 4.4、9.6 节和
 | 2096 | 订阅，只监听回环 | 不可达 |
 | 62789、11111 | api 入站、Xray metrics，只监听回环 | 不可达 |
 | 20241 | cloudflared metrics；M2 没有 cloudflared | 不可达 |
+| 5355 | LLMNR，主配置在所有地址上监听（TCP 和 UDP，运行 48067478365 中由下面的监听清单发现） | 不可达 |
 
-客体按本机的值（vps-hardening 状态文件中的面板端口，生成的配置中 api 入站和 metrics 的端口）核对运行器探测的正好是这些端口，不一致时为测试驱动失败。
+客体按本机的值（vps-hardening 状态文件中的面板端口，生成的配置中 api 入站和 metrics 的端口；80、20241、5355 为固定值）核对运行器探测的正好是这些端口，不一致时为测试驱动失败。
 
 **探测（运行器，`tests/vm.py`）。** 对每个端口同时发起 4 个连接：一个不发数据，只等对方先发来的数据（10 秒）；三个发 TLS ClientHello，分别不带 SNI、以订阅主机名 `sub.proxy.example` 为 SNI、以 `target.example` 为 SNI，取对方出示的证书（不验证）。QEMU 用户网络先在运行器一侧接受连接，再向客体发 SYN（libslirp `src/tcp_subr.c` 的 `tcp_connect`），所以运行器一侧连接成功不说明客体的端口可达，只能看收到的数据和客体一侧的抓包。
 
-**客体一侧的证据。** `ports-begin` 记录 TCP 和 UDP 监听（`ss -Hltn`、`ss -Hlnu`）、UFW 和 sshd jail 的状态、替身日志的位置，并在上行接口上抓客体与运行器之间的 SYN 和 RST，直到 `vt60` 停止。客体看到的运行器地址是 `10.0.2.2`（libslirp `src/socket.c` 的 `sotranslate_accept` 把回环来源换成这个地址）。
+**客体一侧的证据。** `ports-begin` 记录 TCP 和 UDP 监听及其属主进程（`ss -Hltnp`、`ss -Hlnup`）、UFW 和 sshd jail 的状态、替身日志的位置，并在上行接口上抓客体与运行器之间的 SYN 和 RST，直到 `vt60` 停止。客体看到的运行器地址是 `10.0.2.2`（libslirp `src/socket.c` 的 `sotranslate_accept` 把回环来源换成这个地址）。
 
 | 用例 | 判据 |
 |---|---|
