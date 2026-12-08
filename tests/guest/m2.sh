@@ -3813,11 +3813,13 @@ xui_procs() {
 # VT-92: Mihomo as in VT-20; outage.py asks for probe.example through it once
 # a second, each request on a new connection; after five successes x-ui is
 # restarted. The judge bounds the interruption from the requests on either
-# side of the failed ones.
+# side of the failed ones. The observation of 9.7 around it, and the lines of
+# the error log where Xray starts, are evidence only.
 phase_vt92() {
   local pid before after t0 t1 i ok rc=0 judged=0
   mihomo_up vt92 "$VT92_PORT"
   before="$(xui_procs)"
+  edge_begin vt92
   ip netns exec vpsns-client python3 "$BUNDLE/tests/guest/outage.py" --proxy "127.0.0.1:$VT92_PORT" \
     --url http://probe.example/ --body 'stand-in probe.example' --count "$VT92_COUNT" >"$phase_dir/vt92.jsonl" &
   pid=$!
@@ -3825,7 +3827,7 @@ phase_vt92() {
     ok="$(grep -c '"ok": true' "$phase_dir/vt92.jsonl" || true)"
     [ "$ok" -lt 5 ] || break
     if [ "$i" -eq 150 ]; then
-      kill "$pid" 2>/dev/null || true
+      kill "$pid" "$EDGE_PID" 2>/dev/null || true
       driver_fail 'VT-92: five requests did not succeed before the restart'
     fi
     sleep 0.1
@@ -3833,7 +3835,9 @@ phase_vt92() {
   t0="$(date +%s.%N)"
   systemctl restart x-ui.service || rc=$?
   t1="$(date +%s.%N)"
-  wait "$pid" || driver_fail 'VT-92: outage.py failed'
+  wait "$pid" || { kill "$EDGE_PID" 2>/dev/null || true; driver_fail 'VT-92: outage.py failed'; }
+  edge_end
+  grep -F '] core: ' "$PRIVATE/edge-vt92-error.log" >"$phase_dir/vt92-core.txt" || true
   wait_xui_stable
   after="$(xui_procs)"
   mihomo_log vt92
