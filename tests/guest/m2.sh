@@ -3799,6 +3799,11 @@ phase_vt94() {
 
 readonly VT92_COUNT=45
 readonly VT92_PORT=7892
+# Well above REALITY's wait after Xray starts: until its probe of the target
+# ends, about 5 seconds after the start, an authenticated connection waits
+# 5 seconds at a time (detailed design 9.15, 14). With a timeout of 5 seconds
+# those requests failed or succeeded by milliseconds.
+readonly VT92_TIMEOUT=20
 # The line of verification plan VT-92 for "seconds", in seconds.
 readonly VT92_LIMIT=10
 
@@ -3821,7 +3826,8 @@ phase_vt92() {
   before="$(xui_procs)"
   edge_begin vt92
   ip netns exec vpsns-client python3 "$BUNDLE/tests/guest/outage.py" --proxy "127.0.0.1:$VT92_PORT" \
-    --url http://probe.example/ --body 'stand-in probe.example' --count "$VT92_COUNT" >"$phase_dir/vt92.jsonl" &
+    --url http://probe.example/ --body 'stand-in probe.example' --count "$VT92_COUNT" --timeout "$VT92_TIMEOUT" \
+    >"$phase_dir/vt92.jsonl" &
   pid=$!
   for i in $(seq 150); do
     ok="$(grep -c '"ok": true' "$phase_dir/vt92.jsonl" || true)"
@@ -3857,6 +3863,9 @@ with open(path, encoding='utf-8') as f:
 for r in recs:
     print(f"{r['seq']:2d} start {r['start'] - t0:+7.2f} s, end {r['end'] - t0:+7.2f} s: "
           f"{'ok' if r['ok'] else 'failed'}, status {r['status']} {r.get('error', '')}".rstrip())
+if recs:
+    slow = max(recs, key=lambda r: r['end'] - r['start'])
+    print(f"slowest request: {slow['seq']}, started {slow['start'] - t0:+.2f} s, took {slow['end'] - slow['start']:.2f} s")
 
 
 def done(code, text):
@@ -3902,7 +3911,7 @@ if bound > limit:
 done(0, f'the interruption lasted at most {bound:.2f} s')
 PY
     judged=$?
-  tail -n 3 "$phase_dir/vt92-result.txt" | sed 's/^/    /'
+  tail -n 4 "$phase_dir/vt92-result.txt" | sed 's/^/    /'
   case "$judged" in
     0) ;;
     2) driver_fail "VT-92: $(tail -n 1 "$phase_dir/vt92-result.txt")" ;;
