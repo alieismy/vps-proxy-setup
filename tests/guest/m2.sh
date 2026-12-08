@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck source-path=SCRIPTDIR
 # Guest side of the M2 VM tests (detailed design 9, 19; verification plan
-# VT-10 to VT-13, VT-15 to VT-18, VT-20 to VT-34, VT-70, VT-71 and the IPv6
-# part of VT-80). Sources
+# VT-10 to VT-13, VT-15 to VT-18, VT-20 to VT-38, VT-40 to VT-44, VT-60 to
+# VT-62, VT-70, VT-71, VT-92, VT-94 and the IPv6 part of VT-80). Sources
 # tests/guest/m1.sh for its helpers and the phases of the main configuration; tests/vm.py runs one phase per SSH session. The
 # guest is the main configuration with the namespaces, the stand-in and a
 # fresh target-check result of the m1 phase network and the phase m2-prep.
@@ -3780,6 +3780,130 @@ phase_vt60() {
 phase_vt62() {
   capture vt62 "$VH" verify
   expect_rc vt62 0
+}
+
+# ---------------------------------------------------------------------------
+# VT-92 and VT-94 (detailed design 9.15).
+
+# VT-94: on the host of VT-62, vps-hardening's verify and the strict
+# verification of vps-tuning (its README: x-ui.service active, and NOFILE of
+# at least 65536 in its configuration, its main process and their direct
+# children) both pass. The warning count at the end of the second is only
+# recorded.
+phase_vt94() {
+  capture vt94-hardening "$VH" verify
+  capture vt94-tuning env REQUIRE_PROXY_SERVICE=1 PROXY_SERVICE_UNITS=x-ui.service dvt verify
+  expect_rc vt94-hardening 0
+  expect_rc vt94-tuning 0
+}
+
+readonly VT92_COUNT=45
+readonly VT92_PORT=7892
+# The line of verification plan VT-92 for "seconds", in seconds.
+readonly VT92_LIMIT=10
+
+# xui_procs: the main process of x-ui and its direct children (Xray), or "-".
+xui_procs() {
+  local main children=''
+  main="$(systemctl show -P MainPID x-ui.service)"
+  [ "$main" = 0 ] || children="$(pgrep -d ' ' -P "$main" || true)"
+  printf '%s %s\n' "$main" "${children:--}"
+}
+
+# VT-92: Mihomo as in VT-20; outage.py asks for probe.example through it once
+# a second, each request on a new connection; after five successes x-ui is
+# restarted. The judge bounds the interruption from the requests on either
+# side of the failed ones.
+phase_vt92() {
+  local pid before after t0 t1 i ok rc=0 judged=0
+  mihomo_up vt92 "$VT92_PORT"
+  before="$(xui_procs)"
+  ip netns exec vpsns-client python3 "$BUNDLE/tests/guest/outage.py" --proxy "127.0.0.1:$VT92_PORT" \
+    --url http://probe.example/ --body 'stand-in probe.example' --count "$VT92_COUNT" >"$phase_dir/vt92.jsonl" &
+  pid=$!
+  for i in $(seq 150); do
+    ok="$(grep -c '"ok": true' "$phase_dir/vt92.jsonl" || true)"
+    [ "$ok" -lt 5 ] || break
+    if [ "$i" -eq 150 ]; then
+      kill "$pid" 2>/dev/null || true
+      driver_fail 'VT-92: five requests did not succeed before the restart'
+    fi
+    sleep 0.1
+  done
+  t0="$(date +%s.%N)"
+  systemctl restart x-ui.service || rc=$?
+  t1="$(date +%s.%N)"
+  wait "$pid" || driver_fail 'VT-92: outage.py failed'
+  wait_xui_stable
+  after="$(xui_procs)"
+  mihomo_log vt92
+  systemctl stop vps-mihomo-vt92 2>/dev/null || true
+  printf '%s\n' "systemctl restart x-ui.service: began $t0, returned $t1, exit $rc" \
+    "x-ui main process and its children before: $before" "after: $after" >"$phase_dir/vt92-restart.txt"
+  [ "$rc" = 0 ] || fail "VT-92: systemctl restart x-ui.service exited $rc"
+  { [ "${after%% *}" != 0 ] && [ "${after%% *}" != "${before%% *}" ]; } ||
+    driver_fail 'VT-92: the main process of x-ui did not change'
+  python3 - "$phase_dir/vt92.jsonl" "$t0" "$VT92_COUNT" "$VT92_LIMIT" >"$phase_dir/vt92-result.txt" <<'PY' ||
+import json
+import sys
+
+path, t0, count, limit = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])
+with open(path, encoding='utf-8') as f:
+    recs = sorted((json.loads(line) for line in f if line.strip()), key=lambda r: r['seq'])
+for r in recs:
+    print(f"{r['seq']:2d} start {r['start'] - t0:+7.2f} s, end {r['end'] - t0:+7.2f} s: "
+          f"{'ok' if r['ok'] else 'failed'}, status {r['status']} {r.get('error', '')}".rstrip())
+
+
+def done(code, text):
+    print(text)
+    sys.exit(code)
+
+
+# Times are relative to the start of the restart command.
+if [r['seq'] for r in recs] != list(range(count)):
+    done(2, f'{len(recs)} of {count} requests recorded')
+step = max(b['start'] - a['start'] for a, b in zip(recs, recs[1:]))
+if step > 1.5:
+    done(2, f'the requests did not start once a second (largest step {step:.2f} s)')
+before = [r for r in recs if r['end'] < t0]
+if len(before) < 5 or not all(r['ok'] for r in before):
+    done(2, 'not every request that ended before the restart succeeded')
+ok = [r for r in recs if r['ok']]
+failed = [r for r in recs if not r['ok']]
+if failed:
+    # Up at the start of A, the last success before the first failure; up
+    # again by the end of B, the first success after the last failure.
+    first, last = failed[0], failed[-1]
+    earlier = [r for r in ok if r['seq'] < first['seq']]
+    if not earlier:
+        done(2, 'no request succeeded before the first failure')
+    a = earlier[-1]
+    later = [r for r in ok if r['seq'] > last['seq']]
+    print(f"{len(failed)} requests failed; they started from {first['start'] - t0:+.2f} s "
+          f"to {last['start'] - t0:+.2f} s")
+    if not later:
+        done(1, f"no request succeeded after the last failure, {last['end'] - t0:+.2f} s")
+    b = later[0]
+    if len(later) < 5:
+        done(1, f'only {len(later)} requests after the last failure')
+else:
+    print('no request failed')
+    a, b = max(zip(ok, ok[1:]), key=lambda p: p[1]['end'] - p[0]['start'])
+bound = b['end'] - a['start']
+print(f"upper bound of the interruption: {bound:.2f} s, from the start of request {a['seq']} "
+      f"to the end of request {b['seq']}")
+if bound > limit:
+    done(1, f'the interruption may have lasted {bound:.2f} s, more than {limit:g} s')
+done(0, f'the interruption lasted at most {bound:.2f} s')
+PY
+    judged=$?
+  tail -n 3 "$phase_dir/vt92-result.txt" | sed 's/^/    /'
+  case "$judged" in
+    0) ;;
+    2) driver_fail "VT-92: $(tail -n 1 "$phase_dir/vt92-result.txt")" ;;
+    *) fail "VT-92: $(tail -n 1 "$phase_dir/vt92-result.txt")" ;;
+  esac
 }
 
 main "$@"
