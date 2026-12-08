@@ -25,10 +25,12 @@ from a local asset directory. Suites:
   m2-check      one guest with the namespaces, the stand-in and a fresh
                 target-check result: a complete deploy and check (VT-70);
                 then on overlays of it the baseline of M2 and one overlay per
-                VT-71 injection of M2, each judged here against the baseline.
-  m2-sni        one guest: a complete deploy, 443/tcp added with
-                vps-hardening ports and confirmed from a new session, the
-                test deviations, then VT-20 to VT-31 in turn.
+                VT-71 injection of M2, the listener shapes on 443 among them,
+                each judged here against the baseline.
+  m2-sni        one guest, with the ports of VT-60 forwarded: a complete
+                deploy, 443/tcp added with vps-hardening ports and confirmed
+                from a new session, the probes of VT-60 and VT-61 from here and
+                VT-62, then the test deviations and VT-20 to VT-31 in turn.
   m2-fr13       one guest with an IPv6 /64 on the stand-in's veth: a
                 complete deploy with FR-13 enabled, 443/tcp added as in
                 m2-sni, the dual-stack stand-in and the deviations, then
@@ -44,6 +46,8 @@ Evidence goes to .tmp/vm/evidence; it is scanned for the test secrets, also
 when the suite fails, and listed with sizes and digests (verification plan 6).
 """
 import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
@@ -52,6 +56,8 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
+import ssl
 import subprocess
 import tarfile
 import threading
@@ -72,6 +78,18 @@ PORTS_APPLIED = '端口变更已生效，等待确认'
 PORTS_CONFIRMED = '已确认，端口变更生效'
 APPLIED = '加固已应用，等待确认'
 CONFIRMED = '已确认'
+# VT-60 and VT-61 (detailed design 9.14): guest port -> the runner port on
+# loopback that QEMU forwards to it. 22 is the SSH forward; then 443, 80, the
+# panel port of the main configuration, the subscription port, the api
+# inbound, cloudflared's metrics and Xray's metrics. The guest checks the
+# list against the host's own ports and listeners.
+PROBED = {22: SSH_PORT, 443: 40443, 80: 40080, 2053: 42053, 2096: 42096, 62789: 42789, 20241: 40241,
+          11111: 41111}
+# No SNI, the subscription host of the input file (write_input in
+# tests/guest/m1.sh), the target.
+PROBE_SNI = {'tls-none': None, 'tls-sub': 'sub.proxy.example', 'tls-target': 'target.example'}
+PROBE_SECONDS = 10
+GUEST_PROBE = '/root/vps-private/ports-probe.json'
 
 
 def shell_pins():
@@ -188,6 +206,12 @@ M2_INJECTIONS = {
     'install-result': {'secrets.install-result'},
     'state-perms': {'state.perms'},
     'record-node-ip': {'record.consistent'},
+    # The listener shapes of detailed design 9.14: the REALITY inbound
+    # disabled, test sockets on 443.
+    'listen-v4': {'inbounds.set'},
+    'listen-v6only': {'inbounds.set', 'listen.reality'},
+    'listen-split': {'inbounds.set'},
+    'listen-v4-ipv6': {'inbounds.set', 'listen.reality'},
 }
 
 
@@ -246,12 +270,14 @@ class Timings:
 
 
 class Guest:
-    """One boot of a guest disk, with the seed attached and SSH forwarded."""
+    """One boot of a guest disk, with the seed attached and SSH forwarded;
+    FORWARD maps further guest ports to runner ports."""
 
-    def __init__(self, ctx, label, disk):
+    def __init__(self, ctx, label, disk, forward=None):
         self.ctx = ctx
         self.label = label
         self.disk = disk
+        self.forward = forward or {}
         self.evidence = ctx.evidence / label
         self.evidence.mkdir()
         # Guest evidence directories written in this boot; overlays also hold
@@ -267,7 +293,9 @@ class Guest:
                 '-drive', f'file={self.disk},if=virtio,format=qcow2',
                 '-drive', f'file={ctx.work / "seed.img"},if=virtio,format=raw',
                 # No IPv6 from user networking: the main configuration is IPv4 only (verification plan 3.3).
-                '-nic', f'user,model=virtio-net-pci,ipv6=off,hostfwd=tcp:127.0.0.1:{SSH_PORT}-:22']
+                '-nic', 'user,model=virtio-net-pci,ipv6=off,' + ','.join(
+                    f'hostfwd=tcp:127.0.0.1:{runner}-:{port}'
+                    for port, runner in {22: SSH_PORT, **self.forward}.items())]
         self.serial = (self.evidence / 'serial.log').open('wb')
         self.vm = subprocess.Popen(qemu, stdin=subprocess.DEVNULL, stdout=self.serial, stderr=subprocess.STDOUT)
         try:
@@ -804,13 +832,79 @@ def open_443(ctx, guest):
     ctx.require(status == 0 and PORTS_CONFIRMED in output, 'the port change confirmed from a new root session')
 
 
+def probe_quiet(port):
+    """What PORT on the runner sends unasked within PROBE_SECONDS. QEMU's user
+    network accepts each forwarded connection on the runner before it sends
+    the SYN to the guest (libslirp tcp_connect), so only bytes show that the
+    guest port answered (detailed design 9.14)."""
+    try:
+        sock = socket.create_connection(('127.0.0.1', port), timeout=PROBE_SECONDS)
+    except OSError as e:
+        return {'result': 'no forward', 'error': f'{type(e).__name__}: {e}'}
+    with sock:
+        try:
+            data = sock.recv(256)
+        except TimeoutError:
+            return {'result': 'silent'}
+        except OSError as e:
+            return {'result': 'closed', 'error': f'{type(e).__name__}: {e}'}
+    if not data:
+        return {'result': 'closed'}
+    return {'result': 'data', 'first_line': data.split(b'\n')[0].decode('ascii', 'replace').strip()[:80]}
+
+
+def probe_tls(port, sni):
+    """A TLS handshake with PORT on the runner, with SNI or none; the
+    certificate it presents, unverified, as base64 DER."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    try:
+        sock = socket.create_connection(('127.0.0.1', port), timeout=PROBE_SECONDS)
+    except OSError as e:
+        return {'result': 'no forward', 'error': f'{type(e).__name__}: {e}'}
+    try:
+        with context.wrap_socket(sock, server_hostname=sni) as tls:
+            der = tls.getpeercert(binary_form=True)
+            if der is None:
+                return {'result': 'no certificate', 'tls': tls.version(), 'error': 'handshake without a certificate'}
+            return {'result': 'certificate', 'tls': tls.version(), 'der': base64.b64encode(der).decode()}
+    except OSError as e:
+        return {'result': 'no certificate', 'error': f'{type(e).__name__}: {e}'}
+    finally:
+        sock.close()
+
+
+def probe_ports(ctx, guest):
+    """VT-60 and VT-61 from outside the guest (detailed design 9.14): each
+    port of PROBED once unasked and once per SNI of PROBE_SNI, all at once,
+    four connections to each. The results go to the evidence and to the
+    guest, whose phase vt60 judges them."""
+    jobs = [(port, 'quiet', None) for port in PROBED] + [
+        (port, kind, sni) for port in PROBED for kind, sni in PROBE_SNI.items()]
+    with ThreadPoolExecutor(len(jobs)) as pool:
+        futures = [pool.submit(probe_quiet, PROBED[port]) if kind == 'quiet' else
+                   pool.submit(probe_tls, PROBED[port], sni) for port, kind, sni in jobs]
+        results = [dict(future.result(), port=port, probe=kind) for (port, kind, _), future in zip(jobs, futures)]
+    text = json.dumps(results, indent=1, sort_keys=True) + '\n'
+    (guest.evidence / 'ports-probe.json').write_text(text)
+    run(ctx.ssh + [f'umask 077 && cat >{GUEST_PROBE}'], input=text.encode(), timeout=60)
+
+
 def m2_sni(ctx, main):
-    """VT-20 to VT-31 (detailed design 9.7, 9.8): the guest judges each case."""
-    with Guest(ctx, 'sni', ctx.overlay(main, 'sni.qcow2')) as guest:
+    """VT-60 to VT-62 (detailed design 9.14) with this runner as the outside,
+    then VT-20 to VT-31 (9.7, 9.8): the guest judges each case."""
+    forward = {port: runner for port, runner in PROBED.items() if port != 22}
+    with Guest(ctx, 'sni', ctx.overlay(main, 'sni.qcow2'), forward) as guest:
         guest.phase('network', required=True)
         guest.phase('m2-prep', required=True, script='m2.sh')
         guest.phase('sni-deploy', required=True, script='m2.sh')
         open_443(ctx, guest)
+        # The deployed host with 443 open, before any test deviation.
+        guest.phase('ports-begin', script='m2.sh')
+        probe_ports(ctx, guest)
+        guest.phase('vt60', script='m2.sh')
+        guest.phase('vt62', script='m2.sh')
         guest.phase('sni-prep', required=True, script='m2.sh')
         for name in ('vt20', 'vt21', 'vt22', 'vt23', 'vt24', 'vt25', 'vt26'):
             guest.phase(name, script='m2.sh')

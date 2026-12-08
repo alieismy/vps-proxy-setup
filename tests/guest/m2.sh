@@ -1126,6 +1126,7 @@ phase_vt71() {
       panel_api POST "inbounds/setEnable/$INBOUND_ID" "$PRIVATE/vt71-enable.json"
       wait_port 443 none
       ;;
+    listen-v4 | listen-v6only | listen-split | listen-v4-ipv6) vt71_listeners "$name" ;;
     server-names) inbound_edit vless '.streamSettings.realitySettings.serverNames += ["other.example"]' ;;
     share-host) inbound_edit vless '.shareAddr = "node.example"' ;;
     exclude-sub) inbound_edit vless '.excludeFromSub = true' ;;
@@ -1227,7 +1228,107 @@ phase_vt71() {
   wait_xui_stable
   collect_markers
   m2_check check
+  case "$name" in
+    listen-*) vt71_listen_says "$name" ;;
+  esac
   scan_markers
+}
+
+# The listener shapes of detailed design 9.14. listen-v4-ipv6 gives the host
+# a global IPv6 address, on an interface of its own.
+readonly DUMMY6=2001:db8:0:9::1
+# Test sockets on 443, one per argument: v4 on 0.0.0.0, v6only on :: with
+# IPV6_V6ONLY set. Connections stay in the backlog.
+readonly LISTEN443_PY='
+import socket, sys, time
+kept = []
+for shape in sys.argv[1:]:
+    s = socket.socket(socket.AF_INET if shape == "v4" else socket.AF_INET6, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if shape == "v6only":
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    s.bind(("0.0.0.0" if shape == "v4" else "::", 443))
+    s.listen()
+    kept.append(s)
+while True:
+    time.sleep(3600)
+'
+
+# uplink: the interface of the IPv4 default route, QEMU's user network.
+# uplink_addr: the guest's IPv4 address on it.
+uplink() {
+  ip -o -4 route show default | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }'
+}
+uplink_addr() {
+  ip -o -4 addr show dev "$(uplink)" | awk '{ sub(/\/.*/, "", $4); print $4; exit }'
+}
+
+# vt71_listeners NAME: the REALITY inbound disabled as in reality-disabled,
+# so that 443 is free, then test sockets on 443 in the shape NAME names. That
+# the shape takes IPv4, or not, is tried from this host to its uplink
+# address, and for listen-v4-ipv6 that it does not take IPv6, to the dummy
+# address: such connections go over lo, which UFW accepts, so the firewall
+# does not decide them.
+vt71_listeners() {
+  local -a shapes
+  local accept4 accept6='' i
+  inbound_id vless
+  printf '{"enable":false}\n' >"$PRIVATE/vt71-enable.json"
+  panel_api POST "inbounds/setEnable/$INBOUND_ID" "$PRIVATE/vt71-enable.json"
+  wait_port 443 none
+  case "$1" in
+    listen-v4) shapes=(v4); accept4=yes ;;
+    listen-v6only) shapes=(v6only); accept4=no ;;
+    listen-split) shapes=(v4 v6only); accept4=yes ;;
+    listen-v4-ipv6)
+      shapes=(v4)
+      accept4=yes
+      accept6=no
+      ip link add vps-dummy6 type dummy
+      sysctl -q -w net.ipv6.conf.vps-dummy6.disable_ipv6=0
+      ip link set vps-dummy6 up
+      ip -6 addr add "$DUMMY6/64" dev vps-dummy6 nodad
+      ip -br addr >"$phase_dir/addresses.txt"
+      [ "$(vps_fn ipv6_egress_facts)" = '1 0 0' ] || driver_fail 'the host does not have exactly one global IPv6 address'
+      ;;
+  esac
+  systemd-run --quiet --unit vps-listen443 -- python3 -c "$LISTEN443_PY" "${shapes[@]}"
+  for i in $(seq 50); do
+    [ "$(ss -Hltn 'sport = :443' | grep -c .)" != "${#shapes[@]}" ] || break
+    if [ "$i" -ge 50 ]; then
+      journalctl -u vps-listen443 --no-pager >"$phase_dir/listen443.journal" 2>&1 || true
+      driver_fail "the test sockets on 443 did not start (${shapes[*]})"
+    fi
+    sleep 0.2
+  done
+  ss -Hltne 'sport = :443' >"$phase_dir/listen-443.txt"
+  vt71_accepts "$1" "$(uplink_addr)" "$accept4"
+  [ -z "$accept6" ] || vt71_accepts "$1" "$DUMMY6" "$accept6"
+}
+
+# vt71_accepts NAME ADDRESS WANT: a TCP connection from this host to ADDRESS
+# port 443 opens (yes) or does not (no), as WANT says.
+vt71_accepts() {
+  local got=no
+  python3 -c 'import socket, sys; socket.create_connection((sys.argv[1], 443), timeout=5).close()' "$2" \
+    2>/dev/null && got=yes
+  printf '%s port 443 opens: %s\n' "$2" "$got" >>"$phase_dir/accepts.txt"
+  [ "$got" = "$3" ] || fail "VT-71 $1: a connection to $2 port 443 opens: $got, expected $3"
+}
+
+# vt71_listen_says NAME: listen.reality gives the level and the reason of
+# ck_listen_reality for the shape NAME; tests/vm.py judges the levels of all
+# items against the baseline.
+vt71_listen_says() {
+  local level reason
+  case "$1" in
+    listen-v4) level=PASS reason='443/tcp 可接受 IPv4（' ;;
+    listen-split) level=PASS reason='443/tcp 可接受 IPv4 和 IPv6（' ;;
+    listen-v6only) level=FAIL reason='443/tcp 没有可接受 IPv4 的通配监听' ;;
+    listen-v4-ipv6) level=FAIL reason='本机有公网 IPv6 地址，但 443/tcp 没有 IPv6 通配监听' ;;
+  esac
+  grep -E "^\[$level\] listen\.reality " "$phase_dir/check.out" | grep -qF "$reason" ||
+    fail "VT-71 $1: no [$level] listen.reality line saying $reason"
 }
 
 # ---------------------------------------------------------------------------
@@ -3520,6 +3621,162 @@ phase_vt38() {
   users_same vt38 alice carol erin
   users_markers
   scan_markers
+}
+
+# ---------------------------------------------------------------------------
+# Ports: VT-60 to VT-62 (detailed design 9.14; verification plan 4.9). The
+# deployed host with 443/tcp open, before the test deviations. The runner
+# probes the forwarded ports (tests/vm.py probe_ports) between the phases
+# ports-begin and vt60.
+
+# The runner, as the guest sees it on QEMU's user network.
+readonly QEMU_HOST=10.0.2.2
+readonly PORTS_PCAP="$PRIVATE/ports.pcap"
+readonly PORTS_PROBE="$PRIVATE/ports-probe.json"
+readonly SUB_HOST=sub.proxy.example
+readonly CFD_METRICS_PORT=20241
+
+# ports-begin: the TCP and UDP listeners, UFW, the sshd jail, where the
+# stand-in's log ends, and a capture on the uplink of the SYNs and resets
+# between the guest and the runner, which runs on until phase vt60.
+phase_ports_begin() {
+  local dev i
+  ss -Hltn >"$phase_dir/tcp-listeners.txt"
+  ss -Hlnu >"$phase_dir/udp-listeners.txt"
+  ufw status verbose >"$phase_dir/ufw.txt"
+  fail2ban-client status sshd >"$phase_dir/sshd-jail.txt"
+  stat -c %s "$EVIDENCE/standin/connections.jsonl" >"$PRIVATE/ports-standin-offset"
+  dev="$(uplink)"
+  [ -n "$dev" ] || driver_fail 'no IPv4 default route'
+  uplink_addr >"$PRIVATE/ports-guest"
+  printf 'uplink %s, guest address %s\n' "$dev" "$(cat "$PRIVATE/ports-guest")" >"$phase_dir/uplink.txt"
+  rm -f "$PORTS_PCAP" "$PORTS_PROBE"
+  systemctl reset-failed vps-ports-capture.service 2>/dev/null || true
+  systemd-run --quiet --unit vps-ports-capture -- tcpdump -Z root -i "$dev" -nn -U -w "$PORTS_PCAP" \
+    "tcp and host $QEMU_HOST and tcp[tcpflags] & (tcp-syn|tcp-rst) != 0"
+  # tcpdump writes the file header once the capture is active.
+  for i in $(seq 50); do
+    [ "$(stat -c %s "$PORTS_PCAP" 2>/dev/null || echo 0)" -lt 24 ] || return 0
+    [ "$i" -lt 50 ] || break
+    sleep 0.2
+  done
+  driver_fail 'tcpdump did not start'
+}
+
+# ports_count GUEST PORT KIND: in the capture, the SYNs from the runner to
+# GUEST:PORT (syn), the SYN-ACKs from it (synack) or its resets (rst).
+ports_count() {
+  awk -v g="$1.$2" -v h="$QEMU_HOST." -v k="$3" '
+    k == "syn" && index($3, h) == 1 && $5 == g ":" && $7 == "[S]," { n++ }
+    k == "synack" && $3 == g && $7 == "[S.]," { n++ }
+    k == "rst" && $3 == g && $7 ~ /^\[R/ { n++ }
+    END { print n + 0 }' "$phase_dir/capture.txt"
+}
+
+# ports_result PORT PROBE: the runner's result of PROBE (quiet, tls-none,
+# tls-sub, tls-target) on PORT.
+ports_result() {
+  jq -r --argjson p "$1" --arg k "$2" '.[] | select(.port == $p and .probe == $k) | .result' "$PORTS_PROBE"
+}
+
+# VT-60 and VT-61 (detailed design 9.14): from the runner's results, the
+# capture and the stand-in's log. The ports to probe follow from this host;
+# every TCP listener outside loopback must be one of them.
+phase_vt60() {
+  local guest port syn synack kind der extra want got leaf n i offset
+  local -a closed
+  systemctl stop vps-ports-capture.service 2>/dev/null || true
+  [ -s "$PORTS_PROBE" ] || driver_fail 'no results from the runner'
+  [ -s "$PORTS_PCAP" ] || driver_fail 'no capture from ports-begin'
+  cp "$PORTS_PROBE" "$phase_dir/probe.json"
+  tcpdump -nn -tt -r "$PORTS_PCAP" >"$phase_dir/capture.txt" 2>/dev/null || driver_fail 'the capture is unreadable'
+  guest="$(cat "$PRIVATE/ports-guest")"
+
+  closed=(80 "$(state_value panel_port)" "$SUB_PORT"
+    "$(jq -r '[.inbounds[] | select(.tag == "api") | .port] | if length == 1 then .[0] else "" end' "$XRAY_CONFIG")"
+    "$CFD_METRICS_PORT" "$(jq -r '.metrics.listen // "" | sub("^.*:"; "")' "$XRAY_CONFIG")")
+  for port in "${closed[@]}"; do
+    [[ "$port" =~ ^[0-9]+$ ]] || driver_fail "a port to probe is not known (${closed[*]})"
+  done
+  want="$(printf '%s\n' 22 443 "${closed[@]}" | sort -nu | tr '\n' ' ')"
+  got="$(jq -r '[.[].port] | unique | .[]' "$PORTS_PROBE" | sort -nu | tr '\n' ' ')"
+  [ "$want" = "$got" ] || driver_fail "the runner probed the ports $got; this host needs $want"
+  jq -e 'group_by(.port) | all(([.[].probe] | sort) == ["quiet", "tls-none", "tls-sub", "tls-target"])' \
+    "$PORTS_PROBE" >/dev/null || driver_fail 'not one result of each probe for each port'
+  ! jq -e 'any(.[]; .result == "no forward")' "$PORTS_PROBE" >/dev/null ||
+    driver_fail 'a forwarded port did not accept on the runner'
+  extra="$(awk '{ a = $4; p = a; sub(/.*:/, "", p); sub(/:[^:]*$/, "", a); gsub(/[][]/, "", a); sub(/%.*/, "", a)
+      if (a !~ /^127\./ && a != "::1") print p }' "$EVIDENCE/ports-begin/tcp-listeners.txt" | sort -nu |
+    grep -vxF -f <(printf '%s\n' 22 443 "${closed[@]}") || true)"
+  [ -z "$extra" ] || fail "VT-61: TCP listeners outside loopback on ports not probed: $(tr '\n' ' ' <<<"$extra")"
+
+  # VT-60: a probed port answers when the guest sends a SYN-ACK to the runner.
+  # The table first, so that a failure leaves every port in the evidence.
+  : >"$phase_dir/ports.txt"
+  for port in 22 443 "${closed[@]}"; do
+    printf '%s: SYN in %s, SYN-ACK out %s, RST out %s; unasked %s; TLS without SNI, with %s, with target.example: %s\n' \
+      "$port" "$(ports_count "$guest" "$port" syn)" "$(ports_count "$guest" "$port" synack)" \
+      "$(ports_count "$guest" "$port" rst)" \
+      "$(jq -r --argjson p "$port" '.[] | select(.port == $p and .probe == "quiet") | .result + (if .first_line then " (" + .first_line + ")" else "" end)' "$PORTS_PROBE")" \
+      "$SUB_HOST" "$(for kind in tls-none tls-sub tls-target; do ports_result "$port" "$kind"; done | paste -sd, -)" \
+      >>"$phase_dir/ports.txt"
+  done
+  for port in 22 443 "${closed[@]}"; do
+    syn="$(ports_count "$guest" "$port" syn)"
+    synack="$(ports_count "$guest" "$port" synack)"
+    [ "$syn" -ge 1 ] || driver_fail "no SYN of the runner reached port $port"
+    case "$port" in
+      22 | 443) [ "$synack" -ge 1 ] || fail "VT-60: port $port did not answer the runner" ;;
+      *)
+        [ "$synack" = 0 ] || fail "VT-60: port $port answered the runner"
+        [ "$(ports_result "$port" quiet)" != data ] || fail "VT-60: port $port sent data to the runner"
+        ;;
+    esac
+  done
+  jq -e '.[] | select(.port == 22 and .probe == "quiet") | .result == "data" and (.first_line | startswith("SSH-2.0-"))' \
+    "$PORTS_PROBE" >/dev/null || fail 'VT-60: port 22 did not send an SSH banner to the runner'
+
+  # VT-61: only 443 presents a certificate, the stand-in's to each of the
+  # three ClientHellos, and none names the subscription host.
+  leaf="$(openssl x509 -in "$CA_DIR/leaf.crt" -noout -fingerprint -sha256)"
+  n=0
+  while IFS=$'\t' read -r port kind der; do
+    printf '%s' "$der" | base64 -d >"$PRIVATE/ports-cert.der" || driver_fail 'a certificate from the runner is not base64'
+    openssl x509 -inform DER -in "$PRIVATE/ports-cert.der" -noout -subject -issuer -ext subjectAltName \
+      -fingerprint -sha256 >"$phase_dir/cert-$port-$kind.txt" 2>&1 ||
+      fail "VT-61: port $port ($kind) presented something that is not a certificate"
+    ! grep -qiF "$SUB_HOST" "$phase_dir/cert-$port-$kind.txt" ||
+      fail "VT-61: port $port ($kind) presented a certificate that names $SUB_HOST"
+    [ "$port" = 443 ] || fail "VT-61: port $port ($kind) presented a certificate"
+    grep -qxF "$leaf" "$phase_dir/cert-$port-$kind.txt" ||
+      fail "VT-61: port 443 ($kind) presented a certificate other than the stand-in's"
+    n=$((n + 1))
+  done < <(jq -r '.[] | select(.der) | [.port, .probe, .der] | @tsv' "$PORTS_PROBE")
+  [ "$n" = 3 ] || fail "VT-61: port 443 presented $n certificates, not one to each of the three ClientHellos"
+
+  # REALITY forwarded the three to the target: the stand-in completed three
+  # handshakes, with no SNI, the subscription host and target.example. It
+  # logs a connection when it ends.
+  offset="$(cat "$PRIVATE/ports-standin-offset")"
+  for i in $(seq 30); do
+    tail -c "+$((offset + 1))" "$EVIDENCE/standin/connections.jsonl" | grep -v '"event"' >"$phase_dir/standin.jsonl" || true
+    [ "$(jq -s --arg l "$STANDIN:443" '[.[] | select(.tls and .local == $l)] | length' "$phase_dir/standin.jsonl")" \
+      -lt 3 ] || break
+    [ "$i" -lt 30 ] || break
+    sleep 1
+  done
+  got="$(jq -sr --arg l "$STANDIN:443" '[.[] | select(.tls and .local == $l) | .sni // "-"] | sort | join(" ")' \
+    "$phase_dir/standin.jsonl")"
+  [ "$got" = "- $SUB_HOST target.example" ] ||
+    fail "VT-61: the stand-in's TLS connections had the SNIs '$got', not none, $SUB_HOST and target.example"
+  fail2ban-client status sshd >"$phase_dir/sshd-jail.txt"
+  scan_markers
+}
+
+# VT-62: vps-hardening's verify passes on the deployed host with 443/tcp open.
+phase_vt62() {
+  capture vt62 "$VH" verify
+  expect_rc vt62 0
 }
 
 main "$@"
