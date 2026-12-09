@@ -1535,7 +1535,7 @@ edge_end() {
   printf 'access log %s lines, error log %s outbound lines, stand-in %s connections, SYN into %s: %s%s\n' \
     "$(grep -c . "$phase_dir/$n-access.txt")" "$(grep -c . "$phase_dir/$n-error.txt")" \
     "$(grep -c . "$phase_dir/$n-standin.jsonl")" "$STANDIN_NET" \
-    "$(awk '{ printf "%s%s to %s", NR > 1 ? ", " : "", $1, $2 } END { if (!NR) printf "none" }' \
+    "$(awk '{ printf "%s%s to %s", (NR > 1 ? ", " : ""), $1, $2 } END { if (!NR) printf "none" }' \
       "$phase_dir/$n-syn-dest.txt")" \
     "${counts:+; the egress isolation rejected DNS ${counts% *}, other ${counts#* }}" >"$phase_dir/$n-edge.txt"
 }
