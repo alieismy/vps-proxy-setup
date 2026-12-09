@@ -24,9 +24,10 @@ from a local asset directory. Suites:
                 failing installer.
   m2-check      one guest with the namespaces, the stand-in and a fresh
                 target-check result: a complete deploy and check (VT-70);
-                then on overlays of it the baseline of M2 and one overlay per
-                VT-71 injection of M2, the listener shapes on 443 among them,
-                each judged here against the baseline.
+                then on overlays of it the baseline of M2, with the three
+                gates of check injected after it and judged in the guest, and
+                one overlay per VT-71 injection of M2, the listener shapes on
+                443 among them, each judged here against the baseline.
   m2-sni        one guest, with the ports of VT-60 forwarded: a complete
                 deploy, 443/tcp added with vps-hardening ports and confirmed
                 from a new session, the probes of VT-60 and VT-61 from here,
@@ -804,6 +805,8 @@ def m2_check(ctx, main):
     # The deployed host; the baseline and each injection boot an overlay of it.
     with Guest(ctx, 'vt70', ctx.overlay(disk, 'vt70.qcow2')) as guest:
         guest.phase('vt70', script='m2.sh')
+        # The gates stop check, so the guest judges them, not judge_injection.
+        guest.phase('vt71-gates', script='m2.sh')
         guest.poweroff()
     baseline = verdicts(ctx, ctx.evidence / 'vt70/guest/vt70/check.out')
     judge_baseline(ctx, baseline, M2_BASELINE, '9.6', 'VT-70 and the VT-71 baseline of M2')

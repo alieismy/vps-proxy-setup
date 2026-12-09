@@ -1101,6 +1101,40 @@ phase_vt70() {
   scan_markers
 }
 
+# gate_stops NAME ID...: check exited 1 and reported exactly these items, in
+# this order: each ID but the last passed and the last failed.
+gate_stops() {
+  local name="$1" got want id
+  shift
+  expect_rc "$name" 1
+  expect_clean "$name"
+  got="$(sed -n 's/^\[\([A-Z]*\)\] \([^ ]*\).*/\1 \2/p' "$phase_dir/$name.out")"
+  want="$(for id in "${@:1:$#-1}"; do printf 'PASS %s\n' "$id"; done; printf 'FAIL %s' "${!#}")"
+  [ "$got" = "$want" ] || fail "$name: reported [${got//$'\n'/, }], expected [${want//$'\n'/, }]"
+}
+
+# The VT-71 injections of check's three gates (detailed design 9.6, requirements
+# D60), on the guest of VT-70: each stops check at its own item with exit
+# status 1, and the host is unchanged. VT-05 injects the same root and platform
+# functions through the preflight.
+phase_vt71_gates() {
+  local od
+  observe gate-root capture runuser -u "$(id -nu 1000)" -- "$TOOL" check
+  gate_stops gate-root root
+  printf 'PRETTY_NAME="Ubuntu 24.04 LTS"\nID=ubuntu\nVERSION_ID="24.04"\n' >"$PRIVATE/os-release"
+  chmod 0644 "$PRIVATE/os-release"
+  observe gate-platform capture "${BOUND[@]}" "$PRIVATE/os-release" /etc/os-release "$TOOL" check
+  gate_stops gate-platform root platform
+  # A command of check's list that the drivers here do not use, out of the
+  # tool's PATH for this run only. A file bound over it would not do: command -v
+  # still finds a file that is there but not executable.
+  od="$(command -v od)"
+  mv -- "$od" "$PRIVATE/od.vt71"
+  observe gate-deps capture "$TOOL" check
+  mv -- "$PRIVATE/od.vt71" "$od"
+  gate_stops gate-deps root platform deps
+}
+
 # One VT-71 injection of M2 on its own overlay of the deployed disk (detailed
 # design 9.6); tests/vm.py compares the check result with the baseline. The
 # injections named ai-* run on the disk deployed with FR-13 enabled, after
