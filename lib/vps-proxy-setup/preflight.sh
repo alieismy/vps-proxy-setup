@@ -16,7 +16,7 @@ dep_package() {
   case "$1" in
     ss | ip) printf 'iproute2' ;;
     systemctl) printf 'systemd' ;;
-    sha256sum | base64 | timeout) printf 'coreutils' ;;
+    sha256sum | base64 | timeout | od) printf 'coreutils' ;;
     iconv | getent) printf 'libc-bin' ;;
     flock | lslocks) printf 'util-linux' ;;
     *) printf '%s' "$1" ;;
