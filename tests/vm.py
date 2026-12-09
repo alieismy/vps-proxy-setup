@@ -30,8 +30,8 @@ from a local asset directory. Suites:
   m2-sni        one guest, with the ports of VT-60 forwarded: a complete
                 deploy, 443/tcp added with vps-hardening ports and confirmed
                 from a new session, the probes of VT-60 and VT-61 from here,
-                VT-62 and VT-94, then the test deviations and VT-20 to VT-31
-                in turn, and last VT-92, which restarts x-ui.
+                VT-62, VT-94 and VT-55, then the test deviations and VT-20
+                to VT-31 in turn, and last VT-92, which restarts x-ui.
   m2-fr13       one guest with an IPv6 /64 on the stand-in's veth: a
                 complete deploy with FR-13 enabled, 443/tcp added as in
                 m2-sni, the dual-stack stand-in and the deviations, then
@@ -895,8 +895,8 @@ def probe_ports(ctx, guest):
 
 def m2_sni(ctx, main):
     """VT-60 to VT-62 (detailed design 9.14) with this runner as the outside
-    and VT-94 (9.15), then VT-20 to VT-31 (9.7, 9.8) and VT-92 (9.15): the
-    guest judges each case."""
+    and VT-94 (9.15) and VT-55 (9.16), then VT-20 to VT-31 (9.7, 9.8) and
+    VT-92 (9.15): the guest judges each case."""
     forward = {port: runner for port, runner in PROBED.items() if port != 22}
     with Guest(ctx, 'sni', ctx.overlay(main, 'sni.qcow2'), forward) as guest:
         guest.phase('network', required=True)
@@ -909,6 +909,7 @@ def m2_sni(ctx, main):
         guest.phase('vt60', script='m2.sh')
         guest.phase('vt62', script='m2.sh')
         guest.phase('vt94', script='m2.sh')
+        guest.phase('vt55', script='m2.sh')
         guest.phase('sni-prep', required=True, script='m2.sh')
         for name in ('vt20', 'vt21', 'vt22', 'vt23', 'vt24', 'vt25', 'vt26'):
             guest.phase(name, script='m2.sh')

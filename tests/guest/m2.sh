@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # shellcheck source-path=SCRIPTDIR
 # Guest side of the M2 VM tests (detailed design 9, 19; verification plan
-# VT-10 to VT-13, VT-15 to VT-18, VT-20 to VT-38, VT-40 to VT-44, VT-60 to
-# VT-62, VT-70, VT-71, VT-92, VT-94 and the IPv6 part of VT-80). Sources
-# tests/guest/m1.sh for its helpers and the phases of the main configuration; tests/vm.py runs one phase per SSH session. The
+# VT-10 to VT-13, VT-15 to VT-18, VT-20 to VT-38, VT-40 to VT-44, VT-55,
+# VT-60 to VT-62, VT-70, VT-71, VT-92, VT-94 and the IPv6 part of VT-80).
+# Sources tests/guest/m1.sh for its helpers and the phases of the main configuration; tests/vm.py runs one phase per SSH session. The
 # guest is the main configuration with the namespaces, the stand-in and a
 # fresh target-check result of the m1 phase network and the phase m2-prep.
 
@@ -3916,6 +3916,108 @@ PY
     0) ;;
     2) driver_fail "VT-92: $(tail -n 1 "$phase_dir/vt92-result.txt")" ;;
     *) fail "VT-92: $(tail -n 1 "$phase_dir/vt92-result.txt")" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# VT-55 (detailed design 9.16).
+
+readonly VT55_CONTROL=/var/tmp/vt55-control
+
+# VT-55: on the host of VT-94, none of the forms of acme.sh and of a stored
+# Cloudflare API Token that tests/guest/filescan.py looks for, in any file
+# outside the kernel's virtual file systems, the bundle (its tests hold the
+# forms) and the evidence. The same scan must then find each form in a planted
+# tree, or finding nothing would prove nothing.
+phase_vt55() {
+  local judged=0
+  python3 "$BUNDLE/tests/guest/filescan.py" --root / --exclude "$BUNDLE" --exclude "$EVIDENCE" \
+    --expect "$XUI_DB" --expect /usr/local/x-ui/x-ui --expect /etc/crontab --expect /root/.bashrc \
+    >"$phase_dir/vt55-scan.json" || driver_fail 'VT-55: the scan of the host failed'
+  rm -rf "$VT55_CONTROL"
+  python3 - "$VT55_CONTROL" <<'PY' || driver_fail 'VT-55: planting the control tree failed'
+import os
+import sys
+
+
+def put(rel, data):
+    path = os.path.join(sys.argv[1], rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'wb') as f:
+        f.write(data)
+
+
+# Split as in filescan.py.
+cert = b'-----BEGIN ' + b'ARGO TUNNEL TOKEN-----'
+saved = b'SAVED_' + b'CF_'
+put('root/.acme.sh/acme.sh', b'#!/bin/sh\n')
+put('root/.acme.sh/acme.sh.env', b'alias acme.sh=true\n')
+put('root/.acme.sh/account.conf', saved + b"Token='x'\n")
+put('root/.cloudflared/cert.pem', cert + b'\neA==\n')
+# Binary, and the header across two of the scan's 1 MiB blocks.
+put('var/lib/blob.db', b'\0' * (2**20 - 10) + cert + b'\0' * 100)
+put('etc/cron.d/acme', b'0 0 * * * root "/root/.acme.sh"/acme.sh --cron\n')
+put('root/.bashrc', b'. "/root/.acme.sh/acme.sh.env"\n')
+PY
+  python3 "$BUNDLE/tests/guest/filescan.py" --root "$VT55_CONTROL" >"$phase_dir/vt55-control.json" ||
+    driver_fail 'VT-55: the scan of the control tree failed'
+  rm -rf "$VT55_CONTROL"
+  python3 - "$phase_dir/vt55-scan.json" "$phase_dir/vt55-control.json" "$VT55_CONTROL" \
+    >"$phase_dir/vt55-result.txt" <<'PY' ||
+import json
+import os
+import sys
+
+scan_path, control_path, control_root = sys.argv[1:4]
+
+
+def done(code, text):
+    print(text)
+    sys.exit(code)
+
+
+def found(scan):
+    return dict({'names': sorted(scan['names']), 'hooks': sorted(scan['hooks'])},
+                **{k: sorted(v) for k, v in scan['content'].items()})
+
+
+def planted(*rel):
+    return sorted(os.path.join(control_root, r) for r in rel)
+
+
+try:
+    with open(scan_path, encoding='utf-8') as f:
+        scan = json.load(f)
+    with open(control_path, encoding='utf-8') as f:
+        control = json.load(f)
+except (OSError, ValueError) as e:
+    done(2, f'cannot read the scans: {e}')
+print(f"host: {scan['files']} files, {scan['bytes']} bytes in {scan['seconds']} s; excluded "
+      f"{', '.join(scan['excluded'])}; skipped {len(scan['skipped'])} virtual file systems")
+print(f"hook files read: {', '.join(scan['hook_files']) or 'none'}")
+print(f"other names with acme: {', '.join(scan['acme_like']) or 'none'}")
+print(f"paths gone during the scan: {len(scan['vanished'])}")
+want = {'names': planted('root/.acme.sh', 'root/.acme.sh/acme.sh', 'root/.acme.sh/acme.sh.env'),
+        'hooks': planted('etc/cron.d/acme', 'root/.bashrc'),
+        'cloudflared-cert': planted('root/.cloudflared/cert.pem', 'var/lib/blob.db'),
+        'acme-cf-saved': planted('root/.acme.sh/account.conf')}
+if control['errors'] or found(control) != want:
+    done(2, f'the scan of the planted tree found {found(control)}, not {want}')
+print(f'planted tree: all {sum(map(len, want.values()))} planted items found')
+unread = [p for p, read in scan['expected'].items() if not read]
+if scan['errors'] or unread:
+    done(2, f"the scan of the host is incomplete: errors {scan['errors'][:3]}, not read {unread}")
+hits = found(scan)
+if any(hits.values()):
+    done(1, 'found ' + '; '.join(f"{k}: {', '.join(v)}" for k, v in hits.items() if v))
+done(0, 'no acme.sh and no stored Cloudflare API Token in the forms scanned')
+PY
+    judged=$?
+  tail -n 6 "$phase_dir/vt55-result.txt" | sed 's/^/    /'
+  case "$judged" in
+    0) ;;
+    2) driver_fail "VT-55: $(tail -n 1 "$phase_dir/vt55-result.txt")" ;;
+    *) fail "VT-55: $(tail -n 1 "$phase_dir/vt55-result.txt")" ;;
   esac
 }
 

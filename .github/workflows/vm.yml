@@ -22,9 +22,9 @@ jobs:
   #   m2-check: VT-70 and VT-71 (M2 part, the listener shapes on 443
   #   among it) after a complete deploy; VT-33 with the FR-13 outbound and
   #   rule added to the template.
-  #   m2-sni: VT-60 to VT-62 and VT-94 after a complete deploy, probed from
-  #   the runner through forwarded ports; then VT-20 to VT-31 and VT-92 with
-  #   Mihomo.
+  #   m2-sni: VT-60 to VT-62, VT-94 and VT-55 after a complete deploy, the
+  #   ports probed from the runner through forwarded ports; then VT-20 to
+  #   VT-31 and VT-92 with Mihomo.
   #   m2-fr13: VT-32 to VT-34 after a complete deploy with FR-13 enabled,
   #   IPv6 on the stand-in's veth; VT-33 also deployed with FR-13 off.
   #   m2-users: VT-35 after a complete deploy with five codes; VT-40 to
