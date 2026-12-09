@@ -27,6 +27,14 @@ readonly CA_TRUSTED=/usr/local/share/ca-certificates/vps-proxy-setup-test-ca.crt
 readonly XUI_DB=/etc/x-ui/x-ui.db
 readonly XUI_RESULT=/etc/x-ui/install-result.env
 readonly STANDIN=198.51.100.2
+# VT-80 (requirement D51): another IPv4 address of target.example, on the
+# stand-in's veth without a service, and an IPv6 address of it, which the main
+# configuration cannot reach.
+readonly VT80_EXTRA4=198.51.100.3
+readonly VT80_EXTRA6=2001:db8:0:6::2
+readonly VT80_MARK='# vps-vt80'
+# The items target-check runs at each address, tls.group (INFO) aside.
+readonly TC_ADDR_GATES=(tls.handshake tls.version tls.alpn tls.cert http.root probe.host probe.authority)
 # Plan bandwidth for vps-tuning in Mbps; any value in its range will do here.
 readonly TUNING_PORT=100
 # A flag (two regional indicators) and text; the second also has CJK characters.
@@ -59,6 +67,27 @@ vps_fn() {
   )
 }
 
+# deploy_fn FUNC ARGS...: FUNC in a subshell with every module of the tool
+# loaded, as bin/vps-proxy-setup loads them, and its data directory in the
+# same relative place; the M2 drivers call the deploy steps this way
+# (detailed design 19).
+deploy_fn() {
+  (
+    readonly VPS_SHARE_DIR="${LIB%/*/*}/share/vps-proxy-setup"
+    . "$LIB/common.sh"
+    . "$LIB/pins.sh"
+    . "$LIB/platform.sh"
+    . "$LIB/inputs.sh"
+    . "$LIB/probe.sh"
+    . "$LIB/xuidb.sh"
+    . "$LIB/preflight.sh"
+    . "$LIB/check.sh"
+    . "$LIB/target.sh"
+    . "$LIB/deploy.sh"
+    "$@"
+  )
+}
+
 # pin_value NAME: a pinned value of pins.sh, through vps_fn.
 pin_value() {
   printf '%s
@@ -85,19 +114,21 @@ capture() {
 }
 
 # on_tty ERR CMD...: CMD on a new pseudo-terminal, as deploy requires. The
-# only input is end of file. The command's stderr goes to the file ERR instead
-# of the terminal, so the two streams can be told apart. CMD is executed
-# directly: it cannot be a shell function.
+# only input is end of file, or with TTY_INPUT set in the environment that one
+# line, as the administrator would type it. The command's stderr goes to the
+# file ERR instead of the terminal, so the two streams can be told apart. CMD
+# is executed directly: it cannot be a shell function.
 on_tty() {
   timeout --kill-after=10 600 python3 -c '
 import os, pty, sys
+answer = os.environ.pop("TTY_INPUT", None)
 pid, fd = pty.fork()
 if pid == 0:
     f = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.dup2(f, 2)
     os.close(f)
     os.execvp(sys.argv[2], sys.argv[2:])
-os.write(fd, b"\x04")
+os.write(fd, b"\x04" if answer is None else answer.encode() + b"\n")
 out = bytearray()
 while True:
     try:
@@ -178,7 +209,9 @@ expect_no_secret() {
 # Everything a read-only command must leave as it was (verification plan 4,
 # detailed design 9.4). Excluded: /etc/resolv.conf and /etc/adjtime; the
 # content of the 3X-UI database files, compared by db_digest instead; the
-# panel's metrics file, which it rewrites every minute; rule counters.
+# panel's metrics file, which it rewrites every minute; rule counters; the
+# UDP socket that systemd-timesyncd binds to a wildcard ephemeral port for
+# each time request and closes on the reply (run 41595764537).
 snapshot() {
   local name="$1" unit
   {
@@ -198,7 +231,8 @@ snapshot() {
         "$(systemctl is-active "$unit" 2>/dev/null || true)"
     done
     echo '== listeners'
-    ss -Hltnu | awk '{ print $1, $5 }' | sort -u || echo "ss exit $?"
+    ss -Hltnup | awk '!($1 == "udp" && /users:[(][(]"systemd-timesyn",/) { print $1, $5 }' | sort -u ||
+      echo "ss exit $?"
     echo '== packages'
     dpkg-query -W -f '${Package}:${Architecture} ${Version} ${db:Status-Abbrev}\n' || echo "dpkg-query exit $?"
   } >"$phase_dir/snap-$name.txt" 2>&1
@@ -517,7 +551,7 @@ phase_hardening_install() {
   settle
   fixture_check
   bash "$FIXTURES/vps-hardening-install.sh"
-  [ "$("$VH" --version)" = 'vps-hardening 0.1.1' ] || fail 'vps-hardening is not 0.1.1'
+  [ "$("$VH" --version)" = 'vps-hardening 0.2.1' ] || fail 'vps-hardening is not 0.2.1'
 }
 
 installed_files() {
@@ -537,7 +571,7 @@ phase_installer() {
   rm -rf "$rel" "$tampered"
   install -d -m 0755 "$rel"
   install -m 0644 "$BUNDLE/bin/vps-proxy-setup" "$rel/vps-proxy-setup"
-  for file in "$LIB"/*.sh; do
+  for file in "$LIB"/*.sh "$BUNDLE"/share/vps-proxy-setup/*; do
     install -m 0644 "$file" "$rel/"
   done
   (cd "$rel" && sha256sum -- * >"$PRIVATE/SHA256SUMS") && mv "$PRIVATE/SHA256SUMS" "$rel/SHA256SUMS"
@@ -564,6 +598,9 @@ phase_installer() {
   [ "$(stat -c '%U:%G %a' /usr/local/lib/vps-proxy-setup)" = 'root:root 755' ] || fail 'module directory owner or mode'
   [ "$(stat -c '%U:%G %a' /usr/local/share/vps-proxy-setup)" = 'root:root 755' ] || fail 'data directory owner or mode'
   [ -z "$(find /usr/local/lib/vps-proxy-setup -type f ! -perm 0644)" ] || fail 'a module is not 0644'
+  cmp -s "$BUNDLE/share/vps-proxy-setup/clash-rules.yaml" /usr/local/share/vps-proxy-setup/clash-rules.yaml &&
+    [ "$(stat -c '%U:%G %a' /usr/local/share/vps-proxy-setup/clash-rules.yaml)" = 'root:root 644' ] ||
+    fail 'the rule text is not installed as a root file with mode 0644'
   installed_files >"$phase_dir/installed.txt"
 
   capture again bash "$bound" --source-dir "$rel"
@@ -624,7 +661,7 @@ make_test_ca() {
     -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout "$CA_DIR/ca.key" -out "$CA_DIR/ca.crt" 2>/dev/null
   openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj '/CN=target.example' \
     -keyout "$CA_DIR/leaf.key" -out "$CA_DIR/leaf.csr" 2>/dev/null
-  printf '%s\n' 'subjectAltName=DNS:target.example,DNS:other.example' 'extendedKeyUsage=serverAuth' \
+  printf '%s\n' 'subjectAltName=DNS:target.example,DNS:other.example,DNS:probe.example' 'extendedKeyUsage=serverAuth' \
     'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature' >"$CA_DIR/leaf.ext"
   openssl x509 -req -in "$CA_DIR/leaf.csr" -CA "$CA_DIR/ca.crt" -CAkey "$CA_DIR/ca.key" -CAcreateserial -days 3 \
     -extfile "$CA_DIR/leaf.ext" -out "$CA_DIR/leaf.crt" 2>/dev/null
@@ -701,10 +738,16 @@ write_input() {
   done
 }
 
-phase_network() {
-  settle
+# The client and stand-in namespaces (verification plan 3.3). They do not
+# survive a reboot; the test CA and the token on the disk do.
+test_namespaces() {
   netns_pair vpsns-client vps-client0 192.0.2.1 192.0.2.2
   netns_pair vpsns-standin vps-standin0 198.51.100.1 "$STANDIN"
+}
+
+phase_network() {
+  settle
+  test_namespaces
   grep -qF ' target.example ' /etc/hosts ||
     printf '%s target.example other.example probe.example\n' "$STANDIN" >>/etc/hosts
   # VT-04 and VT-05 need an unprivileged account; cloud-init's default user has uid 1000.
@@ -766,20 +809,57 @@ record_ok() {
   [ "$(stat -c '%F %u %a' /etc/vps-proxy-setup)" = 'directory 0 700' ] || fail 'result directory mode'
   [ "$(stat -c '%F %u %a' /etc/vps-proxy-setup/target-check)" = 'directory 0 700' ] || fail 'result directory mode'
   [ "$(stat -c '%F %u %a' "$file")" = 'regular file 0 600' ] || fail 'result file mode'
-  { grep -qx 'format=1' "$file" && grep -qx 'target=target.example' "$file" && grep -qx "result=$1" "$file"; } ||
-    fail "the result file does not say result=$1"
+  { grep -qx 'format=2' "$file" && grep -qx 'target=target.example' "$file" && grep -qx "result=$1" "$file" &&
+    grep -qx "address=ipv4 $STANDIN" "$file"; } || fail "the result file does not say result=$1"
   cp "$file" "$phase_dir/record-$2.txt"
 }
 
+# expect_addr NAME ADDRESS LEVEL ID...: the line of each item gives LEVEL at ADDRESS.
+expect_addr() {
+  local name="$1" addr="$2" level="$3" id
+  shift 3
+  for id in "$@"; do
+    grep -E "^\[[A-Z]+\] ${id//./\\.} " "$phase_dir/$name.out" | grep -qF -- "$addr $level：" ||
+      fail "$name: $id does not give $level at $addr"
+  done
+}
+
+# vt80_hosts ADDRESS: /etc/hosts gives target.example ADDRESS as well, in a
+# line that carries VT80_MARK; with no ADDRESS, the line goes.
+vt80_hosts() {
+  grep -vF -- " $VT80_MARK" /etc/hosts >"$PRIVATE/hosts.new" || true
+  [ "$#" -eq 0 ] || printf '%s target.example %s\n' "$1" "$VT80_MARK" >>"$PRIVATE/hosts.new"
+  cat "$PRIVATE/hosts.new" >/etc/hosts
+}
+
+# The stand-in with --curve prime256v1: a client that offers P-256 completes a
+# TLS 1.3 handshake, one that offers only X25519 does not (VR-9).
+p256_driver() {
+  local group out
+  for group in P-256 X25519; do
+    out="$(timeout 15 openssl s_client -connect "$STANDIN:443" -servername target.example -groups "$group" \
+      </dev/null 2>&1)" || true
+    if [[ "$out" == *$'\nNew, TLSv1.3'* ]]; then
+      printf '%s handshake\n' "$group"
+    else
+      printf '%s no handshake\n' "$group"
+    fi
+  done >"$phase_dir/vt80-p256-driver.txt"
+  [ "$(cat "$phase_dir/vt80-p256-driver.txt")" = $'P-256 handshake\nX25519 no handshake' ] ||
+    fail 'vt80-p256: the stand-in does not offer P-256 alone'
+}
+
 # target_case NAME RC CMD_ARGS...: target-check between snapshots; only its
-# result file may change.
+# result file may change, and what TARGET_CASE_ALLOW (a regex for the lines of
+# the snapshot diff) names.
+TARGET_CASE_ALLOW=''
 target_case() {
   local name="$1" rc="$2"
   shift 2
   observe_begin "$name"
   capture "$name" "$TOOL" target-check "$@"
   # The two directories and the result file; any other file there is a change.
-  observe_end "$name" '/etc/vps-proxy-setup(/target-check(/target\.example)?)?( |$)'
+  observe_end "$name" "/etc/vps-proxy-setup(/target-check(/target\.example)?)?( |\$)${TARGET_CASE_ALLOW:+|$TARGET_CASE_ALLOW}"
   expect_rc "$name" "$rc"
   expect_clean "$name"
   if grep -qF '本次未更新' "$phase_dir/$name.err"; then
@@ -790,7 +870,8 @@ target_case() {
 }
 
 # Every TCP and UDP packet of the capture is between the guest and
-# 198.51.100.2:443; the stand-in saw only the SNI target.example, and in
+# 198.51.100.2:443, or 198.51.100.3:443 of vt80-extra4, which got a SYN;
+# no DNS query, no IPv6. The stand-in saw only the SNI target.example, and in
 # cross mode Host and :authority other.example (DO-8). Only time, addresses
 # and ports of the capture are archived (verification plan 6).
 judge_capture() {
@@ -800,24 +881,27 @@ import json, re, sys
 
 capture, standin, out, flows = sys.argv[1:]
 flow = re.compile(r'\bIP6? (\S+) > (\S+?): ')
-peer = '198.51.100.2.443'
-unexpected, syn, packets, kept = [], 0, 0, []
+peer, extra = '198.51.100.2.443', '198.51.100.3.443'
+unexpected, syn, syn_extra, packets, kept = [], 0, 0, 0, []
 for line in open(capture):
     packets += 1
     m = flow.search(line)
     src, dst = m.groups() if m else ('?', '?')
     kept.append(f'{line.split()[0]} {src} > {dst}\n')
-    if not ((src == peer and dst.startswith('198.51.100.1.')) or (dst == peer and src.startswith('198.51.100.1.'))):
+    if not ((src in (peer, extra) and dst.startswith('198.51.100.1.')) or
+            (dst in (peer, extra) and src.startswith('198.51.100.1.'))):
         unexpected.append(f'{line.split()[0]} {src} > {dst}')
-    elif dst == peer and 'Flags [S]' in line:
-        syn += 1
+    elif 'Flags [S]' in line:
+        syn += dst == peer
+        syn_extra += dst == extra
 with open(flows, 'w') as f:
     f.writelines(kept)
 records = [json.loads(l) for l in open(standin) if l.strip()]
 conns = [r for r in records if 'peer' in r]
 snis = sorted({str(r.get('sni')) for r in conns})
 cross = [q for r in conns if r.get('mode') == 'cross' for q in r['requests']]
-summary = {'packets': packets, 'connections_to_standin': syn, 'unexpected': unexpected,
+summary = {'packets': packets, 'connections_to_standin': syn, 'connections_to_extra': syn_extra,
+           'unexpected': unexpected,
            'standin_connections': len(conns), 'standin_sni': snis,
            'cross_h1_hosts': sorted({q.get('host') for q in cross if q['proto'] == 'http/1.1'}),
            'cross_h2_authorities': sorted({q.get('authority') for q in cross if q['proto'] == 'h2'}),
@@ -827,9 +911,11 @@ with open(out, 'w') as f:
 print(json.dumps(summary, indent=1))
 problems = []
 if unexpected:
-    problems.append('packets other than to 198.51.100.2:443')
+    problems.append('packets other than to 198.51.100.2:443 and 198.51.100.3:443')
 if syn == 0:
     problems.append('no connection to the stand-in captured')
+if syn_extra == 0:
+    problems.append('no connection to 198.51.100.3:443 captured')
 if snis != ['target.example']:
     problems.append('an SNI other than target.example')
 if 'other.example' not in summary['cross_h1_hosts']:
@@ -850,9 +936,13 @@ phase_vt80() {
 
   trust_ca on
   target_case vt80-trusted 0 target.example
-  expect_report vt80-trusted PASS root deps tls.handshake tls.version tls.alpn tls.cert http.root probe.host \
-    probe.authority
+  expect_report vt80-trusted PASS root deps "${TC_ADDR_GATES[@]}"
+  # Each item gives its result at the one address, in the output and in the record.
+  expect_addr vt80-trusted "$STANDIN" PASS "${TC_ADDR_GATES[@]}"
+  expect_addr vt80-trusted "$STANDIN" INFO tls.group
   record_ok PASS trusted
+  [ "$(grep -cE "^check\.[a-z.]+=(PASS|INFO) $STANDIN (PASS|INFO)：" "$phase_dir/record-trusted.txt")" -eq 8 ] ||
+    fail 'vt80-trusted: the record does not give the eight items at the address'
 
   # VT-80: without the test CA the certificate is invalid; the HTTP checks still run.
   trust_ca off
@@ -875,6 +965,60 @@ phase_vt80() {
   expect_report vt81-cross-default PASS probe.host probe.authority
   standin strict
 
+  # VT-80 (requirement D51): the gates of detailed design 5, one change of
+  # the stand-in or of the hosts file at a time, each undone after its case.
+  standin strict --curve prime256v1
+  p256_driver
+  target_case vt80-p256 1 target.example
+  expect_fails vt80-p256 tls.handshake
+  expect_report vt80-p256 SKIP tls.version tls.alpn tls.cert http.root probe.host probe.authority
+  record_ok FAIL p256
+
+  # A redirect to another path of the same host name, which returns 200.
+  standin strict --root-redirect /ok
+  target_case vt80-redirect 0 target.example
+  expect_report vt80-redirect PASS "${TC_ADDR_GATES[@]}"
+  expect_text vt80-redirect "$STANDIN PASS：/ 经 1 次同一主机名的跳转到 /ok，返回 200"
+  record_ok PASS redirect
+
+  standin strict --root-redirect https://other.example/
+  target_case vt80-redirect-other 1 target.example
+  expect_fails vt80-redirect-other http.root
+  expect_text vt80-redirect-other "$STANDIN FAIL：/ 返回 302，跳转到别的主机名 other.example"
+  record_ok FAIL redirect-other
+
+  standin strict --root-status 403
+  target_case vt80-403 1 target.example
+  expect_fails vt80-403 http.root
+  expect_text vt80-403 "$STANDIN FAIL：/ 返回 403"
+  record_ok FAIL 403
+  standin strict
+
+  # A second IPv4 address without a service: it alone does not pass.
+  ip -n vpsns-standin addr add "$VT80_EXTRA4/24" dev eth0
+  vt80_hosts "$VT80_EXTRA4"
+  target_case vt80-extra4 1 target.example
+  vt80_hosts
+  ip -n vpsns-standin addr del "$VT80_EXTRA4/24" dev eth0
+  expect_fails vt80-extra4 tls.handshake
+  expect_text vt80-extra4 "$VT80_EXTRA4 FAIL：5 次只提供 X25519 的 TLS 握手全部失败"
+  expect_addr vt80-extra4 "$STANDIN" PASS "${TC_ADDR_GATES[@]}"
+  expect_addr vt80-extra4 "$VT80_EXTRA4" SKIP tls.version tls.alpn tls.cert http.root probe.host probe.authority
+  record_ok FAIL extra4
+  grep -qx "address=ipv4 $VT80_EXTRA4" "$phase_dir/record-extra4.txt" ||
+    fail 'vt80-extra4: the record does not list the second address'
+
+  # An IPv6 address: the main configuration has no usable IPv6, so it is not
+  # checked and the result still passes.
+  vt80_hosts "$VT80_EXTRA6"
+  target_case vt80-extra6 0 target.example
+  vt80_hosts
+  expect_report vt80-extra6 PASS "${TC_ADDR_GATES[@]}"
+  expect_text vt80-extra6 'IPv6 地址未测（本机没有可用的 IPv6）'
+  record_ok PASS extra6
+  grep -qx "address=ipv6 $VT80_EXTRA6 未测：本机没有可用的 IPv6" "$phase_dir/record-extra6.txt" ||
+    fail 'vt80-extra6: the record does not list the IPv6 address as not checked'
+
   stop_capture
   start_time_sync
   judge_capture
@@ -886,7 +1030,8 @@ phase_vt80() {
   standin cross --large
   target_case vt81-large 0 target.example --probe-host other.example
   expect_report vt81-large PASS http.root probe.host probe.authority
-  [ "$(grep -cE '^\[PASS\] probe\.(host|authority) +探测请求返回 200，内容与基准相同' "$phase_dir/vt81-large.out")" -eq 2 ] ||
+  [ "$(grep -cE "^\[PASS\] probe\.(host|authority) +$STANDIN PASS：探测请求返回 200，内容与基准相同" \
+    "$phase_dir/vt81-large.out")" -eq 2 ] ||
     fail 'vt81-large: the probes did not compare equal on the first 4 MiB'
   # The other bound: the bodies differ at the last byte of the first 4 MiB,
   # which a read or comparison of less would miss.
@@ -902,12 +1047,13 @@ phase_vt80() {
     "$EVIDENCE/standin/connections.jsonl" >/dev/null || fail 'vt81-large: a body was sent to the end'
 
   # A target without h2: curl --http2 falls back to HTTP/1.1, which the h2
-  # requests must not take as their answer.
+  # requests must not take as their answer; http.root does not pass then
+  # (requirement D51).
   standin strict --http1-only
   target_case vt80-http1 1 target.example
-  expect_fails vt80-http1 tls.alpn
+  expect_fails vt80-http1 tls.alpn http.root
   expect_report vt80-http1 PASS tls.handshake tls.cert probe.host
-  expect_report vt80-http1 WARN http.root probe.authority
+  expect_report vt80-http1 WARN probe.authority
   [ "$(grep -c '没有协商到 HTTP/2' "$phase_dir/vt80-http1.out")" -eq 2 ] ||
     fail 'vt80-http1: http.root and probe.authority do not both report the missing HTTP/2'
   record_ok FAIL http1
@@ -980,7 +1126,9 @@ phase_vt01() {
   observe vt01 capture_tty "$TOOL" deploy --input "$input"
   expect_rc vt01 1
   expect_clean vt01
-  expect_err vt01 '[x] 预检通过；之后的步骤在 M2 实现，主机未改动'
+  # The change plan is shown; end of file at the confirmation cancels (detailed design 2.5).
+  expect_err vt01 '输入 yes 继续'
+  expect_err vt01 '[x] 已取消，主机未改动'
   expect_report vt01 PASS "${PREFLIGHT_PASS[@]}"
   expect_report vt01 WARN inputs.node_ip
   expect_report vt01 INFO inputs.sub_host inputs.target inputs.remark inputs.users inputs.ipv6_ai_egress \
@@ -1205,14 +1353,19 @@ phase_s3() {
 # ---------------------------------------------------------------------------
 # VT-71 to VT-76: check on an S1 host (detailed design 9.3, 9.5)
 
-# Leak markers (verification plan 3.4, VT-74): the install result and secret
+# Leak markers (verification plan 3.4, VT-74): the install result (or the copy
+# the M2 tests keep of it, since deploy deletes it), the handoff and secret
 # values of the database, at least 8 characters so that they cannot match by
 # chance. They stay in PRIVATE; tests/vm.py reads them for its own scan.
 collect_markers() {
+  local f
   {
     [ ! -s "$PRIVATE/token-markers" ] || cat "$PRIVATE/token-markers"
-    [ ! -r "$XUI_RESULT" ] ||
-      sed -n 's/^XUI_\(USERNAME\|PASSWORD\|WEB_BASE_PATH\|ACCESS_URL\|API_TOKEN\)=//p' "$XUI_RESULT"
+    for f in "$XUI_RESULT" "$PRIVATE/install-result.env"; do
+      [ ! -r "$f" ] || sed -n 's/^XUI_\(USERNAME\|PASSWORD\|WEB_BASE_PATH\|ACCESS_URL\|API_TOKEN\)=//p' "$f"
+    done
+    [ ! -r /etc/vps-proxy-setup/handoff ] || jq -r '.panel.username, .panel.password, .panel.webBasePath,
+      (.users[] | .subscriptionUrl, .mihomoUrl)' /etc/vps-proxy-setup/handoff
     [ ! -e "$XUI_DB" ] || db_secret_values
   } | sed 's#^/##; s#/$##' | awk 'length($0) >= 8' | sort -u >"$PRIVATE/markers"
   printf '%s markers\n' "$(wc -l <"$PRIVATE/markers")" >"$phase_dir/markers.txt"
@@ -1228,7 +1381,9 @@ con = sqlite3.connect(sys.argv[1], uri=True, timeout=5)
 queries = ["SELECT value FROM settings WHERE key IN ('webBasePath', 'subPath', 'subClashPath', 'subJsonPath', "
            "'secret', 'subURI', 'subClashURI', 'subJsonURI')",
            'SELECT username FROM users', 'SELECT password FROM users', 'SELECT uuid FROM clients',
-           'SELECT sub_id FROM clients', 'SELECT token FROM api_tokens']
+           'SELECT sub_id FROM clients', 'SELECT token FROM api_tokens',
+           "SELECT json_extract(stream_settings, '$.realitySettings.privateKey') FROM inbounds",
+           "SELECT json_extract(stream_settings, '$.realitySettings.shortIds[0]') FROM inbounds"]
 for query in queries:
     try:
         for (value,) in con.execute(query):
@@ -1575,9 +1730,14 @@ main() {
     vt72) phase_vt72 ;;
     vt75) phase_vt75 ;;
     inject) phase_inject "${2:?injection name}" ;;
-    *) fail "unknown phase: $phase" ;;
+    *)
+      # Phases of a script that sources this one (tests/guest/m2.sh).
+      declare -F "phase_${phase//-/_}" >/dev/null || fail "unknown phase: $phase"
+      "phase_${phase//-/_}" "${@:2}"
+      ;;
   esac
   log "phase $* passed"
 }
 
-main "$@"
+# Sourced by tests/guest/m2.sh for its helpers; it calls main itself.
+[ "${BASH_SOURCE[0]}" != "$0" ] || main "$@"
